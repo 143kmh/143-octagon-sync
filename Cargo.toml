@@ -15,7 +15,7 @@ serde_json = "1"
 
 [features]
 default = []
-gui = ["dep:eframe", "dep:rfd"]
+gui = ["dep:eframe", "dep:rfd", "dep:keyring", "dep:image", "dep:base64"]
 
 [dependencies.eframe]
 version = "0.31"
@@ -28,3 +28,19 @@ version = "0.15"
 optional = true
 default-features = false
 features = ["xdg-portal", "async-std"]
+
+[dependencies.keyring]
+version = "3.6"
+optional = true
+default-features = false
+features = ["windows-native", "sync-secret-service", "crypto-rust"]
+
+[dependencies.image]
+version = "0.25"
+optional = true
+default-features = false
+features = ["jpeg"]
+
+[dependencies.base64]
+version = "0.22"
+optional = true
