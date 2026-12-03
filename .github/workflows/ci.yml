@@ -16,7 +16,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - name: Linux native GUI build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxinerama-dev
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxinerama-dev
       - run: cargo +stable test
       - run: cargo +stable build --release
       - uses: actions/upload-artifact@v4
