@@ -2,7 +2,7 @@
 
 Optional, open-source local evidence uploader for Aimbeast and 143 Octagon. If a qualifying PB is detected by the website, you do not need this program.
 
-**Not a release.** The observed Aimbeast files are UTF-16 LE JSON objects containing parallel arrays of attempts, with date-only labels and no Steam or task ID. The preview supports manual uploads and a foreground watch mode; real before/after append behavior has been confirmed for one Normal scenario; the production endpoint still requires verification. No tray, automatic startup, or updater yet. Automatic score acceptance is disabled by default on the server. CI is provided for Windows and Linux. Commit the generated Cargo.lock after the first successful dependency resolution before distributing binaries, and switch release builds to `--locked`.
+**Not a release.** The observed Aimbeast files are UTF-16 LE JSON objects containing parallel arrays of attempts, with date-only labels and no Steam or task ID. The preview supports manual uploads, a foreground watch mode and an optional native graphical window; real before/after append behavior has been confirmed for one Normal scenario; the production endpoint still requires verification. No tray, automatic startup, or updater yet. Automatic score acceptance is disabled by default on the server. CI is provided for Windows and Linux. Commit the generated Cargo.lock after the first successful dependency resolution before distributing binaries, and switch release builds to `--locked`.
 
 ## Build from source
 
@@ -11,9 +11,16 @@ Install a stable Rust toolchain, then run:
 ```sh
 cargo test
 cargo build --release
+cargo build --release --features gui
 ```
 
 The executable is `target/release/octagon-sync.exe` on Windows, `target/release/octagon-sync` on Linux. GitHub Actions builds preview artifacts (not signed releases). Do not distribute them as production-ready until audited.
+
+## Graphical preview
+
+Run `cargo run --features gui` with no arguments, or start the GUI build executable without arguments. Select the dedicated Trainer/Statistics/Normal directory, enter the match ID and upload token from My Fight, read the upload disclosure and explicitly enable consent, then press START SYNC. STOP prevents subsequent uploads after the current request finishes. The window remains open; there is no tray or startup persistence. The on-screen session log retains the last 200 messages in memory, not on disk. Folder and token are not persisted by the application. Closing the window exits the process.
+
+The UI is optional; the CLI build does not compile eframe or rfd. Linux GUI uses native windowing and the desktop file-picker portal, which may require the corresponding desktop service. GUI builds have more dependencies and a larger binary than CLI builds. Neither variant has completed an independent security audit.
 
 ## Usage (after the website feature is deployed)
 
@@ -60,8 +67,8 @@ Give your AI agent this repository and ask it to enumerate all filesystem reads/
 ## Roadmap
 
 - Extend the successful Normal before/after append experiment to more game versions and scenarios; verify Ranked schema and filename identity; strengthen integrity checks before enabling automatic scoring.
-- Add a tiny tray UI and explicit folder permission, dry-run preview, and start/stop control.
-- Add persistent UI transmission log, stronger file identity and explicit approval for any Ranked support.
+- Add optional system tray and dry-run preview; graphical folder selection, consent, and start/stop control are implemented.
+- Evaluate optional local log export, stronger file identity and explicit approval for any Ranked support. Current log is in memory only.
 - Verify Windows/Linux operation, lock dependencies, and produce versioned checksummed release artifacts.
 
 MIT. No private website source is included.
