@@ -21,8 +21,9 @@ Never make a private repository public to distribute a binary.
   manual upload, and the server receives only eligible Normal evidence. Verify
   that Ranked is never read or counted from Normal data, a revoked token stops
   upload, and no upload happens after Stop apart from a request already in flight.
-  Use a test account/match or an explicitly configured isolated deployment, not
-  an unrelated player's match.
+  Use an explicitly authorized test account/match, not an unrelated player's
+  match. The distributed executable has a fixed production endpoint; isolated
+  database/worker tests do not imply it connected to a staging origin.
 - Review dependencies and privacy/security changes. The current build does not
   add Authenticode or claim an independent audit. Clearly disclose this status
   and platform requirements in the release notes before publishing.
