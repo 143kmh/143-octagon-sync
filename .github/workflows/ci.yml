@@ -13,25 +13,36 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
       - name: Linux native GUI build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxinerama-dev
-      - run: cargo +stable test
-      - run: cargo +stable build --release
+      - name: Resolve lockfile only when absent (preview bootstrap)
+        shell: bash
+        run: |
+          if [ ! -f Cargo.lock ]; then cargo +stable generate-lockfile; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cargo-lock-${{ matrix.os }}
+          path: Cargo.lock
+          if-no-files-found: error
+      - run: cargo +stable test --locked
+      - run: cargo +stable build --locked --release
+      - name: Stage CLI with SHA-256
+        run: python scripts/stage.py cli
       - uses: actions/upload-artifact@v4
         with:
           name: octagon-sync-${{ matrix.os }}-cli-preview
-          path: |
-            target/release/octagon-sync
-            target/release/octagon-sync.exe
+          path: dist/cli/
           if-no-files-found: error
-      - run: cargo +stable test --features gui
-      - run: cargo +stable build --release --features gui
+      - run: cargo +stable test --locked --features gui
+      - run: cargo +stable build --locked --release --features gui
+      - name: Stage GUI with SHA-256
+        run: python scripts/stage.py gui
       - uses: actions/upload-artifact@v4
         with:
           name: octagon-sync-${{ matrix.os }}-gui-preview
-          path: |
-            target/release/octagon-sync
-            target/release/octagon-sync.exe
+          path: dist/gui/
           if-no-files-found: error
