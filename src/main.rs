@@ -69,6 +69,7 @@ fn read_run(dir: &Dir, name: &str) -> Result<RunFile> {
     file.take((MAX_FILE + 1) as u64).read_to_end(&mut data)?;
     if data.len() > MAX_FILE { return Err("File too large".into()); }
     let raw = decode_history(data)?;
+    if raw.len() > MAX_FILE { return Err("Decoded file too large".into()); }
     if !valid_json(&raw) { return Err("Expected a UTF-8 JSON object or array".into()); }
     Ok(RunFile { filename: name.to_owned(), raw })
 }
@@ -152,45 +153,68 @@ fn watch(dir: &Dir, match_id: &str) -> Result<()> {
     let token = rpassword::prompt_password("Paste your Octagon upload token: ")?;
     let token = token.trim();
     if !valid_token(token) { return Err("Invalid upload token".into()); }
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    watch_loop(dir, match_id, token, &stop, |line| println!("{line}"))
+}
+
+fn normal_folder(folder: &Path) -> bool {
+    folder.file_name().and_then(|n|n.to_str()) == Some("Normal")
+        && folder.parent().and_then(|p|p.file_name()).and_then(|n|n.to_str()) == Some("Statistics")
+        && folder.parent().and_then(Path::parent).and_then(|p|p.file_name()).and_then(|n|n.to_str()) == Some("Trainer")
+}
+
+// Shared CLI/GUI worker. All filesystem reads are constrained to the explicit
+// directory capability; the network destination is fixed in request().
+fn watch_loop(dir: &Dir, match_id: &str, token: &str,
+              stop: &std::sync::atomic::AtomicBool, mut log: impl FnMut(String)) -> Result<()> {
+    use std::sync::atomic::Ordering;
     let client = Client::builder().https_only(true).redirect(Policy::none()).no_proxy()
-        .timeout(Duration::from_secs(20)).build()?;
+        .timeout(Duration::from_secs(15)).build()?;
     let mut last: std::collections::HashMap<(u8,u32,String), String> = Default::default();
-    loop {
+    let mut waiting = std::collections::HashSet::new();
+    while !stop.load(Ordering::Relaxed) {
         match request::<Manifest>(&client, token, &serde_json::json!({"action":"manifest","matchId":match_id})) {
             Ok(manifest) => {
                 if manifest.targets.len() > 3 { return Err("Unexpected manifest size".into()); }
                 last.retain(|(slot,rev,name),_| manifest.targets.iter().any(|t|t.slot==*slot&&t.revision==*rev&&t.filename==*name));
                 for t in manifest.targets {
+                    if stop.load(Ordering::Relaxed) { break; }
                     if t.board != "Normal" || !valid_name(&t.filename) || !(1..=3).contains(&t.slot) || t.revision == 0 { continue; }
-                    let file = match read_run(dir, &t.filename) {
-                        Ok(f) => f,
-                        Err(_) => { println!("Waiting for readable history: {}", t.filename); continue; }
-                    };
                     let key = (t.slot,t.revision,t.filename.clone());
+                    let file = match read_run(dir, &t.filename) {
+                        Ok(f) => { waiting.remove(&key); f },
+                        Err(_) => { if waiting.insert(key) { log(format!("Waiting for readable history: {}", t.filename)); } continue; }
+                    };
                     if last.get(&key) == Some(&file.raw) { continue; }
+                    if stop.load(Ordering::Relaxed) { break; }
+                    log(format!("Uploading {} ({} bytes)", t.filename, file.raw.len()));
                     let result = request::<Observation>(&client, token, &serde_json::json!({
                         "action":"observe","matchId":match_id,"slot":t.slot,"revision":t.revision,
                         "filename":file.filename,"raw":file.raw
                     }));
                     match result {
                         Ok(o) => {
-                            println!("{}: {} · {} new runs · score {}",t.filename,o.state,o.new_runs,o.score.as_deref().unwrap_or("—"));
+                            log(format!("{}: {} · {} new runs · score {}",t.filename,o.state,o.new_runs,o.score.as_deref().unwrap_or("—")));
                             last.insert(key,file.raw);
                         }
                         Err(e) => {
                             if e.to_string().starts_with("HTTP 401") { return Err("Token expired or revoked".into()); }
-                            println!("{}: {e}",t.filename);
+                            log(format!("{}: {e}",t.filename));
                         }
                     }
                 }
             }
             Err(e) => {
                 if e.to_string().starts_with("HTTP 401") { return Err("Token expired or revoked".into()); }
-                println!("Manifest unavailable: {e}");
+                log(format!("Manifest unavailable: {e}"));
             }
         }
-        std::thread::sleep(Duration::from_secs(30));
+        for _ in 0..120 {
+            if stop.load(Ordering::Relaxed) { break; }
+            std::thread::sleep(Duration::from_millis(250));
+        }
     }
+    Ok(())
 }
 
 fn usage() {
@@ -206,8 +230,7 @@ fn run() -> Result<()> {
         }
         [cmd, folder, match_id] if cmd == "watch" => {
             let p = Path::new(folder);
-            if !valid_match(match_id) || p.file_name().and_then(|n| n.to_str()) != Some("Normal")
-                || p.parent().and_then(|p|p.file_name()).and_then(|n|n.to_str()) != Some("Statistics") {
+            if !valid_match(match_id) || !normal_folder(p) {
                 return Err("Choose Aimbeast Trainer/Statistics/Normal and a valid match ID".into());
             }
             let dir = Dir::open_ambient_dir(folder, ambient_authority())?;
@@ -238,7 +261,15 @@ fn run() -> Result<()> {
     }
 }
 
+#[cfg(feature="gui")]
+mod gui;
+
 fn main() {
+    #[cfg(feature="gui")]
+    if env::args_os().len() == 1 {
+        if let Err(e) = gui::launch() { eprintln!("GUI: {e}"); std::process::exit(1); }
+        return;
+    }
     if let Err(e) = run() { eprintln!("Error: {e}"); std::process::exit(1); }
 }
 
