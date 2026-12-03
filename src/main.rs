@@ -42,6 +42,19 @@ fn valid_json(raw: &str) -> bool {
         Ok(serde_json::Value::Object(_)) | Ok(serde_json::Value::Array(_)))
 }
 
+fn decode_history(data: Vec<u8>) -> Result<String> {
+    if data.starts_with(&[0xff, 0xfe]) || data.starts_with(&[0xfe, 0xff]) {
+        let le = data[0] == 0xff;
+        let body = &data[2..];
+        if body.len() % 2 != 0 { return Err("Truncated UTF-16 file".into()); }
+        let units: Vec<u16> = body.chunks_exact(2).map(|c| {
+            if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }
+        }).collect();
+        return Ok(String::from_utf16(&units)?);
+    }
+    Ok(String::from_utf8(data)?)
+}
+
 fn read_run(dir: &Dir, name: &str) -> Result<RunFile> {
     if !valid_name(name) { return Err("Select a direct JSON filename, not a path".into()); }
     let before = dir.symlink_metadata(name)?;
@@ -55,7 +68,7 @@ fn read_run(dir: &Dir, name: &str) -> Result<RunFile> {
     let mut data = Vec::new();
     file.take((MAX_FILE + 1) as u64).read_to_end(&mut data)?;
     if data.len() > MAX_FILE { return Err("File too large".into()); }
-    let raw = String::from_utf8(data)?;
+    let raw = decode_history(data)?;
     if !valid_json(&raw) { return Err("Expected a UTF-8 JSON object or array".into()); }
     Ok(RunFile { filename: name.to_owned(), raw })
 }
@@ -106,8 +119,82 @@ fn upload(match_id: &str, files: &[RunFile]) -> Result<Receipt> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+#[derive(Deserialize)]
+struct Manifest { targets: Vec<Target> }
+#[derive(Deserialize)]
+struct Target { slot: u8, revision: u32, filename: String, board: String }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Observation { state: String, new_runs: u32, score: Option<String> }
+
+fn request<T: serde::de::DeserializeOwned>(
+    client: &Client, token: &str, body: &serde_json::Value
+) -> Result<T> {
+    let r = client.post(ENDPOINT).bearer_auth(token).json(body).send()
+        .map_err(|_| "Connection failed")?;
+    let status = r.status();
+    if !status.is_success() { return Err(format!("HTTP {status}").into()); }
+    let mut bytes = Vec::new();
+    r.take(65537).read_to_end(&mut bytes)?;
+    if bytes.len() > 65536 { return Err("Unexpected response size".into()); }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn watch(dir: &Dir, match_id: &str) -> Result<()> {
+    println!("Watch mode: only server-listed direct JSON filenames in the chosen Normal folder.");
+    println!("Entire matching history is sent to {} when changed. First snapshot is a baseline.", ENDPOINT);
+    println!("No unrelated files, no recursive scan. Stop with Ctrl+C. Editable JSON is not proof of identity.");
+    print!("Type WATCH to start: ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    if answer.trim() != "WATCH" { return Ok(()); }
+    let token = rpassword::prompt_password("Paste your Octagon upload token: ")?;
+    let token = token.trim();
+    if !valid_token(token) { return Err("Invalid upload token".into()); }
+    let client = Client::builder().https_only(true).redirect(Policy::none()).no_proxy()
+        .timeout(Duration::from_secs(20)).build()?;
+    let mut last: std::collections::HashMap<(u8,u32,String), String> = Default::default();
+    loop {
+        match request::<Manifest>(&client, token, &serde_json::json!({"action":"manifest","matchId":match_id})) {
+            Ok(manifest) => {
+                if manifest.targets.len() > 3 { return Err("Unexpected manifest size".into()); }
+                last.retain(|(slot,rev,name),_| manifest.targets.iter().any(|t|t.slot==*slot&&t.revision==*rev&&t.filename==*name));
+                for t in manifest.targets {
+                    if t.board != "Normal" || !valid_name(&t.filename) || !(1..=3).contains(&t.slot) || t.revision == 0 { continue; }
+                    let file = match read_run(dir, &t.filename) {
+                        Ok(f) => f,
+                        Err(_) => { println!("Waiting for readable history: {}", t.filename); continue; }
+                    };
+                    let key = (t.slot,t.revision,t.filename.clone());
+                    if last.get(&key) == Some(&file.raw) { continue; }
+                    let result = request::<Observation>(&client, token, &serde_json::json!({
+                        "action":"observe","matchId":match_id,"slot":t.slot,"revision":t.revision,
+                        "filename":file.filename,"raw":file.raw
+                    }));
+                    match result {
+                        Ok(o) => {
+                            println!("{}: {} · {} new runs · score {}",t.filename,o.state,o.new_runs,o.score.as_deref().unwrap_or("—"));
+                            last.insert(key,file.raw);
+                        }
+                        Err(e) => {
+                            if e.to_string().starts_with("HTTP 401") { return Err("Token expired or revoked".into()); }
+                            println!("{}: {e}",t.filename);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if e.to_string().starts_with("HTTP 401") { return Err("Token expired or revoked".into()); }
+                println!("Manifest unavailable: {e}");
+            }
+        }
+        std::thread::sleep(Duration::from_secs(30));
+    }
+}
+
 fn usage() {
-    eprintln!("143 Octagon Sync (preview)\n  octagon-sync list <folder>\n  octagon-sync submit <folder> <match-id> <file.json> [file.json ...]\n\nNo automatic scanning/upload. Select only the dedicated run-results folder.");
+    eprintln!("143 Octagon Sync (preview)\n  octagon-sync list <folder>\n  octagon-sync submit <folder> <match-id> <file.json> [file.json ...]\n\nWatch: octagon-sync watch <Statistics/Normal> <match-id>\nSelect only the dedicated run-results folder.");
 }
 
 fn run() -> Result<()> {
@@ -116,6 +203,15 @@ fn run() -> Result<()> {
         [cmd, folder] if cmd == "list" => {
             let dir = Dir::open_ambient_dir(folder, ambient_authority())?;
             list(&dir)
+        }
+        [cmd, folder, match_id] if cmd == "watch" => {
+            let p = Path::new(folder);
+            if !valid_match(match_id) || p.file_name().and_then(|n| n.to_str()) != Some("Normal")
+                || p.parent().and_then(|p|p.file_name()).and_then(|n|n.to_str()) != Some("Statistics") {
+                return Err("Choose Aimbeast Trainer/Statistics/Normal and a valid match ID".into());
+            }
+            let dir = Dir::open_ambient_dir(folder, ambient_authority())?;
+            watch(&dir, match_id)
         }
         [cmd, folder, match_id, names @ ..] if cmd == "submit" => {
             if !valid_match(match_id) || names.is_empty() || names.len() > MAX_FILES {
@@ -163,6 +259,13 @@ mod tests {
         assert!(!valid_json("null"));
         assert!(!valid_json("{invalid}"));
         assert!(!valid_json("\"text\""));
+    }
+    #[test]
+    fn utf16_history() {
+        let raw = "{\"Date\":[],\"Score\":[]}";
+        let bytes: Vec<u8> = [0xff,0xfe].into_iter().chain(raw.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(decode_history(bytes).unwrap(),raw);
+        assert!(decode_history(vec![0xff,0xfe,0x7b]).is_err());
     }
     #[test]
     fn identity_validation() {
