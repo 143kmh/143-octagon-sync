@@ -1,0 +1,101 @@
+name: Build stable Octagon Sync release draft
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable version tag (vMAJOR.MINOR.PATCH), pointing at a reviewed main commit
+        required: true
+        type: string
+      create_draft:
+        description: Create a private draft in this public repository after tests pass (never auto-publish)
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: octagon-sync-release-${{ inputs.tag }}
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          commit="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
+          git merge-base --is-ancestor "$commit" origin/main
+          git show "$commit:Cargo.lock" > /dev/null
+          git show "$commit:Cargo.toml" | python -c '
+          import sys, tomllib
+          version = tomllib.loads(sys.stdin.read())["package"]["version"]
+          assert "v" + version == sys.argv[1], "Cargo package version differs from the tag"
+          ' "$RELEASE_TAG"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+  build:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            asset: octagon-sync-linux-x64.tar.gz
+          - os: windows-2022
+            asset: octagon-sync-windows-x64.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Linux desktop build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxinerama-dev
+      - run: cargo +1.100.1 test --locked
+      - run: cargo +1.100.1 test --locked --features gui
+      - run: cargo +1.100.1 build --locked --release --features gui
+      - run: python scripts/test_discovery.py
+      - run: python scripts/package_release.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/release/${{ matrix.asset }}
+          if-no-files-found: error
+  draft:
+    if: ${{ inputs.create_draft }}
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Assemble verified asset checksums
+        working-directory: release-assets
+        run: |
+          sha256sum octagon-sync-linux-x64.tar.gz octagon-sync-windows-x64.zip > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Create unpublished release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          gh release create "$RELEASE_TAG" --verify-tag --draft --title "143 Octagon Sync $RELEASE_TAG" --generate-notes \
+            release-assets/octagon-sync-linux-x64.tar.gz \
+            release-assets/octagon-sync-windows-x64.zip \
+            release-assets/SHA256SUMS
+          gh release view "$RELEASE_TAG" --json isDraft,url,assets

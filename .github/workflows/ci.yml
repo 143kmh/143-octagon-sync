@@ -1,6 +1,7 @@
-name: Build and test preview
+name: Build and test client
 on:
   push:
+    branches: ['**']
   pull_request:
   workflow_dispatch:
 permissions:
@@ -15,21 +16,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install 1.100.1 --profile minimal
       - name: Linux native GUI build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxinerama-dev
-      - name: Resolve lockfile only when absent (preview bootstrap)
-        shell: bash
-        run: |
-          if [ ! -f Cargo.lock ]; then cargo +stable generate-lockfile; fi
       - uses: actions/upload-artifact@v4
         with:
           name: cargo-lock-${{ matrix.os }}
           path: Cargo.lock
           if-no-files-found: error
-      - run: cargo +stable test --locked
-      - run: cargo +stable build --locked --release
+      - run: cargo +1.100.1 test --locked
+      - run: cargo +1.100.1 build --locked --release
       - name: Stage CLI with SHA-256
         run: python scripts/stage.py cli
       - uses: actions/upload-artifact@v4
@@ -37,8 +34,8 @@ jobs:
           name: octagon-sync-${{ matrix.os }}-cli-preview
           path: dist/cli/
           if-no-files-found: error
-      - run: cargo +stable test --locked --features gui
-      - run: cargo +stable build --locked --release --features gui
+      - run: cargo +1.100.1 test --locked --features gui
+      - run: cargo +1.100.1 build --locked --release --features gui
       - name: Stage GUI with SHA-256
         run: python scripts/stage.py gui
       - uses: actions/upload-artifact@v4
@@ -46,3 +43,8 @@ jobs:
           name: octagon-sync-${{ matrix.os }}-gui-preview
           path: dist/gui/
           if-no-files-found: error
+      - name: Smoke-test the CLI entry point and release archive
+        shell: bash
+        run: |
+          python scripts/test_discovery.py
+          python scripts/package_release.py

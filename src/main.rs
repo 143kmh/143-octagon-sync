@@ -1,4 +1,5 @@
-//! Explicitly selected run files only. No background tasks, telemetry, or game hooks.
+//! User-authorized run synchronization. No telemetry, startup persistence or game hooks.
+mod discovery;
 use cap_std::{ambient_authority, fs::Dir};
 use reqwest::{blocking::Client, redirect::Policy};
 use serde::{Deserialize, Serialize};
@@ -193,31 +194,88 @@ fn watch(dir: &Dir, match_id: Option<&str>) -> Result<()> {
     watch_loop(dir, match_id, token, &stop, |line| println!("{line}"), |_| {})
 }
 
-fn normal_folder(folder: &Path) -> bool {
-    folder.file_name().and_then(|n|n.to_str()) == Some("Normal")
-        && folder.parent().and_then(|p|p.file_name()).and_then(|n|n.to_str()) == Some("Statistics")
-        && folder.parent().and_then(Path::parent).and_then(|p|p.file_name()).and_then(|n|n.to_str()) == Some("Trainer")
+fn normal_candidates(folder: Option<&str>) -> Vec<std::path::PathBuf> {
+    match folder {
+        Some(folder) => discovery::find_from(Path::new(folder)),
+        None => discovery::discover(),
+    }
+}
+
+fn locate(folder: Option<&str>) -> Result<()> {
+    let candidates = normal_candidates(folder);
+    if candidates.is_empty() {
+        return Err("No Aimbeast Normal history folder found. Supply your Steam or Aimbeast folder.".into());
+    }
+    for path in candidates { println!("{}", path.display()); }
+    Ok(())
+}
+
+fn start_watch(folder: Option<&str>, match_id: Option<&str>) -> Result<()> {
+    if match_id.is_some_and(|id| !valid_match(id)) { return Err("Invalid match ID".into()); }
+    let candidates = normal_candidates(folder);
+    let [selected] = &candidates[..] else {
+        return Err(if candidates.is_empty() {
+            "No Aimbeast Normal history folder found. Select your Steam or Aimbeast folder."
+        } else {
+            "Multiple Aimbeast installations found. Run locate and pass the exact Normal folder to watch."
+        }.into());
+    };
+    let dir = Dir::open_ambient_dir(selected, ambient_authority())?;
+    println!("Normal history folder: {}", selected.display());
+    watch(&dir, match_id)
+}
+
+// This transport seam exists for deterministic unit tests, never as a user
+// setting. Production always uses request(), whose only endpoint is fixed.
+trait WatchTransport {
+    fn manifest(&mut self, body: &serde_json::Value) -> Result<Manifest>;
+    fn observe(&mut self, body: &serde_json::Value) -> Result<Observation>;
+}
+
+struct HttpWatch<'a> { client: Client, token: &'a str }
+impl WatchTransport for HttpWatch<'_> {
+    fn manifest(&mut self, body: &serde_json::Value) -> Result<Manifest> {
+        request(&self.client, self.token, body)
+    }
+    fn observe(&mut self, body: &serde_json::Value) -> Result<Observation> {
+        request(&self.client, self.token, body)
+    }
+}
+
+fn wait_for_poll(stop: &std::sync::atomic::AtomicBool) {
+    use std::sync::atomic::Ordering;
+    for _ in 0..120 {
+        if stop.load(Ordering::Relaxed) { break; }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 // Shared CLI/GUI worker. All filesystem reads are constrained to the explicit
-// directory capability; the network destination is fixed in request().
+// directory capability; production outbound requests have a fixed host.
 fn watch_loop(dir: &Dir, match_id: Option<&str>, token: &str,
-              stop: &std::sync::atomic::AtomicBool, mut log: impl FnMut(String), mut update:impl FnMut(&Manifest)) -> Result<()> {
-    use std::sync::atomic::Ordering;
+              stop: &std::sync::atomic::AtomicBool, log: impl FnMut(String), update:impl FnMut(&Manifest)) -> Result<()> {
     let client = Client::builder().https_only(true).redirect(Policy::none()).no_proxy()
         .timeout(Duration::from_secs(15)).build()?;
+    watch_with_transport(dir, match_id, stop, &mut HttpWatch { client, token }, log, update, wait_for_poll)
+}
+
+fn watch_with_transport(dir: &Dir, match_id: Option<&str>, stop: &std::sync::atomic::AtomicBool,
+                        transport: &mut impl WatchTransport, mut log: impl FnMut(String),
+                        mut update: impl FnMut(&Manifest),
+                        mut wait: impl FnMut(&std::sync::atomic::AtomicBool)) -> Result<()> {
+    use std::sync::atomic::Ordering;
     let mut last: std::collections::HashMap<(u8,u32,String), String> = Default::default();
     let mut waiting = std::collections::HashSet::new();
     let mut current_match:Option<String>=None;
     while !stop.load(Ordering::Relaxed) {
         let body=match match_id {Some(id)=>serde_json::json!({"action":"manifest","matchId":id}),None=>serde_json::json!({"action":"manifest"})};
-        match request::<Manifest>(&client, token, &body) {
+        match transport.manifest(&body) {
             Ok(manifest) => {
                 if manifest.targets.len() > 3 { return Err("Unexpected manifest size".into()); }
                 update(&manifest);
                 let new_id=manifest.fight.as_ref().map(|m|m.id.clone());
                 if current_match!=new_id {last.clear();waiting.clear();current_match=new_id.clone();log(match &new_id {Some(_)=>"Current fight updated".into(),None=>"No active fight; idle".into()});}
-                let Some(active_id)=new_id else {for _ in 0..120 {if stop.load(Ordering::Relaxed){break;}std::thread::sleep(Duration::from_millis(250));}continue;};
+                let Some(active_id)=new_id else {wait(stop);continue;};
                 if !valid_match(&active_id) {return Err("Invalid match from server".into());}
                 last.retain(|(slot,rev,name),_| manifest.targets.iter().any(|t|t.slot==*slot&&t.revision==*rev&&t.filename==*name));
                 waiting.retain(|(slot,rev,name)| manifest.targets.iter().any(|t|t.slot==*slot&&t.revision==*rev&&t.filename==*name));
@@ -238,7 +296,7 @@ fn watch_loop(dir: &Dir, match_id: Option<&str>, token: &str,
                     if stop.load(Ordering::Relaxed) { break; }
                     if raw.len()>MAX_FILE {continue;}
                     log(format!("Uploading {} ({} bytes)", t.filename, raw.len()));
-                    let result = request::<Observation>(&client, token, &serde_json::json!({
+                    let result = transport.observe(&serde_json::json!({
                         "action":"observe","matchId":active_id,"slot":t.slot,"revision":t.revision,
                         "filename":file.filename,"raw":raw
                     }));
@@ -259,16 +317,13 @@ fn watch_loop(dir: &Dir, match_id: Option<&str>, token: &str,
                 log(format!("Manifest unavailable: {e}"));
             }
         }
-        for _ in 0..120 {
-            if stop.load(Ordering::Relaxed) { break; }
-            std::thread::sleep(Duration::from_millis(250));
-        }
+        wait(stop);
     }
     Ok(())
 }
 
 fn usage() {
-    eprintln!("143 Octagon Sync (preview)\n  octagon-sync list <folder>\n  octagon-sync submit <folder> <match-id> <file.json> [file.json ...]\n\nWatch: octagon-sync watch <Statistics/Normal> [match-id]\nSelect only the dedicated run-results folder.");
+    eprintln!("143 Octagon Sync\n  octagon-sync locate [Steam/Aimbeast/Normal folder]\n  octagon-sync watch [Steam/Aimbeast/Normal folder] [match-id]\n\nAdvanced manual mode:\n  octagon-sync list <folder>\n  octagon-sync submit <folder> <match-id> <file.json> [file.json ...]");
 }
 
 fn run() -> Result<()> {
@@ -278,19 +333,11 @@ fn run() -> Result<()> {
             let dir = Dir::open_ambient_dir(folder, ambient_authority())?;
             list(&dir)
         }
-        [cmd, folder] if cmd == "watch" => {
-            if !normal_folder(Path::new(folder)){return Err("Choose Aimbeast Trainer/Statistics/Normal".into());}
-            let dir=Dir::open_ambient_dir(folder,ambient_authority())?;
-            watch(&dir,None)
-        }
-        [cmd, folder, match_id] if cmd == "watch" => {
-            let p = Path::new(folder);
-            if !valid_match(match_id) || !normal_folder(p) {
-                return Err("Choose Aimbeast Trainer/Statistics/Normal and a valid match ID".into());
-            }
-            let dir = Dir::open_ambient_dir(folder, ambient_authority())?;
-            watch(&dir, Some(match_id))
-        }
+        [cmd] if cmd == "locate" => locate(None),
+        [cmd, folder] if cmd == "locate" => locate(Some(folder)),
+        [cmd] if cmd == "watch" => start_watch(None, None),
+        [cmd, folder] if cmd == "watch" => start_watch(Some(folder), None),
+        [cmd, folder, match_id] if cmd == "watch" => start_watch(Some(folder), Some(match_id)),
         [cmd, folder, match_id, names @ ..] if cmd == "submit" => {
             if !valid_match(match_id) || names.is_empty() || names.len() > MAX_FILES {
                 return Err("Provide a match ID and 1–10 JSON filenames".into());
@@ -368,6 +415,73 @@ mod tests {
         let bytes: Vec<u8> = [0xff,0xfe].into_iter().chain(raw.encode_utf16().flat_map(u16::to_le_bytes)).collect();
         assert_eq!(decode_history(bytes).unwrap(),raw);
         assert!(decode_history(vec![0xff,0xfe,0x7b]).is_err());
+    }
+    #[test]
+    fn in_memory_watch_transport_sends_baseline_and_new_normal_once() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::{fs, path::PathBuf};
+        use serde_json::{json, Value};
+
+        fn sample(scores: &[u64]) -> String {
+            let n=scores.len();
+            json!({"Date":vec!["3/12/2026";n],"Score":scores,"ExtraScore":vec![0;n],
+                "Accuracy":vec![75;n],"CriticalRate":vec![0;n],"Damage":vec![0;n],
+                "Kills":vec![0;n],"TTK":vec![0;n],"TBK":vec![0;n],"DistanceTraveled":vec![0;n]}).to_string()
+        }
+
+        #[derive(Default)]
+        struct Mock { manifest_calls: usize, snapshots: Vec<Vec<u64>> }
+        impl WatchTransport for Mock {
+            fn manifest(&mut self, body: &Value) -> Result<Manifest> {
+                assert_eq!(*body,json!({"action":"manifest","matchId":"qa-match"}));
+                self.manifest_calls+=1;
+                Ok(serde_json::from_value(json!({
+                    "profile":{"nickname":"QA","elo":null,"division":null,"status":"ACTIVE","avatarKey":null},
+                    "match":{"id":"qa-match","week":1,"state":"LIVE","cutoff":"2099-01-01","opponents":[],"scenarios":[]},
+                    "targets":[{"slot":1,"revision":1,"filename":"normal.json","board":"Normal"},
+                               {"slot":2,"revision":1,"filename":"ranked.json","board":"Ranked"}]
+                }))?)
+            }
+            fn observe(&mut self, body: &Value) -> Result<Observation> {
+                assert_eq!(body["action"], "observe");
+                assert_eq!(body["matchId"], "qa-match");
+                assert_eq!(body["slot"], 1);
+                assert_eq!(body["revision"], 1);
+                assert_eq!(body["filename"], "normal.json");
+                let sent:Value=serde_json::from_str(body["raw"].as_str().unwrap())?;
+                let scores:Vec<u64>=serde_json::from_value(sent["Score"].clone())?;
+                self.snapshots.push(scores);
+                let baseline=self.snapshots.len()==1;
+                Ok(Observation{state:(if baseline {"BASELINE"} else {"OBSERVED"}).into(),
+                    new_runs:if baseline {0}else{1},score:(!baseline).then_some("900".into())})
+            }
+        }
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self){let _=fs::remove_dir_all(&self.0);} }
+        let root=env::temp_dir().join(format!("octagon-watch-transport-{}",std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let _cleanup=Cleanup(root.clone());
+        let normal=root.join("Trainer/Statistics/Normal");
+        fs::create_dir_all(&normal).unwrap();
+        fs::write(normal.join("normal.json"),sample(&[950])).unwrap();
+        fs::write(normal.join("ranked.json"),sample(&[9999])).unwrap();
+        fs::write(normal.join("unlisted.json"),sample(&[7777])).unwrap();
+        let dir=Dir::open_ambient_dir(&normal,ambient_authority()).unwrap();
+        let mut mock=Mock::default();
+        let mut log=Vec::new();
+        let mut n=0;
+        let stop=AtomicBool::new(false);
+        watch_with_transport(&dir,Some("qa-match"),&stop,&mut mock,|s| log.push(s),|_|{},
+            |control|{
+                n+=1;
+                if n==1 { fs::write(normal.join("normal.json"),sample(&[950,900])).unwrap(); }
+                if n==3 { control.store(true,Ordering::Relaxed); }
+            }).unwrap();
+        assert_eq!(mock.manifest_calls,3);
+        assert_eq!(mock.snapshots,vec![vec![950],vec![950,900]]);
+        assert!(log.iter().any(|s|s.contains("BASELINE")&&s.contains("0 new runs")));
+        assert!(log.iter().any(|s|s.contains("OBSERVED")&&s.contains("1 new runs")&&s.contains("900")));
     }
     #[test]
     fn identity_validation() {

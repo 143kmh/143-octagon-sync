@@ -1,78 +1,102 @@
-# 143 Octagon Sync — developer preview
+# 143 Octagon Sync
 
-Optional, open-source local evidence uploader for Aimbeast and 143 Octagon. If a qualifying PB is detected by the website, you do not need this program.
+A Windows and Linux client for sending **Normal** Aimbeast history for your own
+143 Octagon match. You can use the website without installing this app if the
+Aimbeast API already confirms your result.
 
-**Not a release.** The observed Aimbeast files are UTF-16 LE JSON objects containing parallel arrays of attempts, with date-only labels and no Steam or task ID. The preview supports manual uploads, a foreground watch mode and an optional native graphical window; real before/after append behavior has been confirmed for one Normal scenario; the production endpoint still requires verification. Optional Windows and Linux tray controls are implemented; no automatic startup or updater. Automatic score acceptance is disabled by default on the server. CI is provided for Windows and Linux. Before distributing production binaries, commit Cargo.lock and use `--locked` in release builds.
+## Play and sync
 
-## Build from source
+1. In 143 Octagon, open **My Fight → Local results → 143 Octagon Sync** and
+   generate a personal token. In the app, paste it and choose **Connect**.
+   Remembering it in the OS credential vault is optional.
+2. The app looks for Aimbeast in standard Steam locations and registered Steam
+   libraries. If nothing is found, choose **Choose Steam or Aimbeast folder…**
+   and select your Steam install, Steam library, Aimbeast install or the
+   **Trainer/Statistics/Normal** directory. If there are multiple installations,
+   pick the one you actually use. The resolved Normal folder is displayed.
+3. Read the consent text, allow synchronization and choose **Start Sync**.
+   Leave it running while you play. The first successful snapshot establishes
+   a baseline; start before playing the attempts that you want to count. When
+   you stop, no new upload begins; a request already in flight may finish.
+4. Check the result on **My Fight**. Uploading does not guarantee acceptance.
+   Automatic scoring depends on league policy. A new draft revision needs its
+   own baseline. An old or tied PB is not proof of a new attempt.
 
-Install a stable Rust toolchain, then run:
+You do not select individual Normal files. The server supplies the expected
+Normal filenames for your match and the client sends only changed, validated
+histories for those names. It never submits Ranked local history: the old
+date-only JSON data do not prove the correct Ranked board or mode. Use
+website-supported Ranked evidence and review instead.
 
-```sh
-cargo test
-cargo build --release
-cargo build --release --features gui
-```
+The tray has Open, Stop and Quit on supported Windows/Linux desktops. Closing
+the window exits; no auto-start, auto-update or background service is installed.
+Folder and upload consent are not retained. Disconnect/forget removes the saved
+local credential; revoke it on the site to invalidate it everywhere. Linux GUI
+folder picking needs a working desktop file-picker portal; the CLI does not.
 
-The executable is `target/release/octagon-sync.exe` on Windows, `target/release/octagon-sync` on Linux. GitHub Actions builds preview artifacts (not signed releases) with SHA256SUMS, BUILD.txt (source commit, platform, Rust compiler), and the exact Cargo.lock used for that build. CI uses --locked once the lock has been generated. Until Cargo.lock is committed, separate runners can resolve different dependencies. Do not distribute them as production-ready until audited.
-
-## Graphical preview
-
-Run `cargo run --features gui` with no arguments, or start the GUI build executable without arguments. Create your personal token in My Fight → Octagon Sync, paste it once, and press CONNECT. Optionally remember it in the native credential vault. The app displays your nickname, avatar (supported Steam JPEGs), belt, Elo and current fight. Select the dedicated Trainer/Statistics/Normal directory, read the upload disclosure and explicitly enable consent, then press START SYNC. The active session discovers the next fight and updated scenarios automatically. STOP prevents subsequent uploads after the current request finishes. On Windows and Linux desktops with StatusNotifierItem support the tray has Open, Stop synchronization and Quit. The window can be minimized; it remains recoverable from the taskbar. No background persistence after closing. If tray creation fails, normal window mode is retained. The on-screen session log retains the last 200 messages in memory, not on disk. The folder and upload consent are not persisted. With Remember enabled the personal token is stored in Windows Credential Manager or Linux Secret Service, never a plaintext config. On restart the client attempts to reconnect using that credential; uploading still requires explicit folder selection and consent. Disconnect / forget removes the local credential; revoke the token on the website to invalidate it everywhere. Closing the window exits the process.
-
-The UI is optional; the CLI build does not compile eframe or rfd. Linux GUI uses native windowing and the desktop file-picker portal, which may require the corresponding desktop service. GUI builds have more dependencies and a larger binary than CLI builds. Neither variant has completed an independent security audit.
-
-## Usage (after the website feature is deployed)
-
-1. On the website, open My Fight → Local results → 143 Octagon Sync. Generate a personal sync token. It is valid until revoked or replaced, and is bound to your Octagon account. It can read your profile/current fight and upload only for your own open match. The website shows the secret only once at creation. Manual CLI submit still takes an explicit match ID; the GUI and automatic watch do not.
-2. Choose the dedicated folder containing actual run JSON, not your home directory, desktop, game configuration directory or any folder with unrelated files. List the direct JSON filenames if needed:
-
-```sh
-cargo run -- list "/path/to/run-results"
-```
-
-3. Explicitly select the run files to submit:
-
-```sh
-cargo run -- submit "/path/to/run-results" "MATCH_ID" "run1.json" "run2.json"
-```
-
-4. Review the exact filenames and byte counts, type SEND, then paste the token at the hidden input prompt. Do not pass tokens as command-line arguments or publish them. Verify the submission in My Fight. Uploads alone do not award points. Manual review must occur before cutoff.
-
-## Foreground watch mode
-
-Aimbeast stores statistics beneath its Steam installation:
-`Aimbeast/Aimbeast/Trainer/Statistics/Normal` and `Ranked`. Select the Normal directory (relative path is the same on Windows/Linux). Ranked is deliberately not read: the current league uses normal boards, and its ranked file identity is not yet verified.
+## Command line
 
 ```sh
-cargo run -- watch "/path/to/Aimbeast/Aimbeast/Trainer/Statistics/Normal"
+octagon-sync locate
+octagon-sync locate "/path/to/Steam"
+octagon-sync watch
+octagon-sync watch "/path/to/SteamLibrary"
 ```
 
-After WATCH confirmation and a hidden token prompt, the client polls the site's manifest every 30 seconds, reads only listed direct filenames, and sends only changed histories. No entire-folder recursive upload, no startup persistence; Ctrl+C stops it. Baseline is the first successful snapshot after selection; old rows are excluded, and new slot revisions establish new baselines. An edited/truncated/reordered history is rejected. A file that does not yet exist is not treated as proof of an empty baseline. The API may already count a qualifying new PB without the utility. The utility cannot independently authenticate the game-produced data.
+`locate` prints paths without reading run contents, asking for credentials or
+uploading. If automatic watch finds multiple installations, pass the exact
+Normal path from `locate`. Watch displays the selected path and requires
+typing `WATCH` before it asks for a token. Ctrl+C stops foreground watch.
 
-## Security and privacy
+Advanced manual diagnostics remain available: `list <folder>` and
+`submit <folder> <match-id> <file.json> [...] `. Manual submission requires
+explicit filename selection/confirmation and uploads full selected JSON.
+There is no need to use it in the normal automatic flow.
 
-- The only application HTTP destination is https://143aim.club/api/octagon/desktop (including the avatar fetched via a fixed-host, bounded server proxy; the client does not contact Steam directly). HTTPS certificate checks are enabled, redirects and HTTP proxy discovery disabled. No telemetry, remote configuration or self-update. Dependency downloading during a source build is separate from running the program.
-- Explicit folder capability via cap-std; direct filenames only, no recursion, no absolute paths, parent traversal, symlinks or non-regular files accepted by initial checks. The program does not scan other folders or access game processes. Do not use an actively hostile or concurrently modified directory; the preview has not undergone a platform-specific filesystem race audit.
-- List reads names and file types only. Submit reads explicitly named files; UTF-8 or BOM-marked UTF-16 JSON objects/arrays, at most 128 KiB each, 10 per batch, 512 KiB total. No filesystem paths are transmitted.
-- Manual JSON contents are uploaded in full after explicit confirmation. Watch mode uploads entire changed matching histories after explicit WATCH consent, including earlier scores; the server retains row hashes and newly observed best scores, not raw history text for watch mode. Manual JSON format alone cannot distinguish run data from a config or private file. Watch mode is limited to the server-listed names in the selected Statistics/Normal directory; name matching is not proof of scenario identity. Inspect files yourself and never upload unrelated JSON. Administrators can inspect submitted contents. Raw evidence is scheduled for deletion after 14 days, with review metadata retained.
-- The token is never written to plaintext application files, environment variables or command-line arguments. GUI may store it in the native OS credential vault with consent; CLI keeps it in memory. Avoid clipboard exposure; revoke a compromised token on the website. No Steam password or Discord token required.
-- No automatic startup or installation. Only the opt-in native vault credential persists. Close the application to stop it.
-- Server-side authentication, rate limits, match membership, deduplication and evidence review remain authoritative. Editable local JSON is not proof of authenticity.
+## Build / verify
 
-## Audit it yourself
+Install Rust 1.100.1 and the usual desktop GUI build dependencies. The project
+uses the committed dependency lockfile:
 
-Give your AI agent this repository and ask it to enumerate all filesystem reads/writes, outbound requests, secrets handling, dependencies, CI permissions, and any gaps between the privacy claims and implementation. Inspect dependencies too. Source visibility alone is not proof that any downloaded binary corresponds to it; build from source or verify a future reproducible release.
+```sh
+cargo +1.100.1 test --locked
+cargo +1.100.1 build --release --locked --features gui
+python scripts/test_discovery.py
+```
 
-## Verify a preview artifact
+The executable is `target/release/octagon-sync.exe` on Windows or
+`target/release/octagon-sync` on Linux. Omitting `--features gui` builds a
+smaller command-line-only binary. Build from source if you don't want to trust
+a downloadable executable.
 
-Use only the artifact from the matching GitHub Actions run and source commit. Unpack it and verify `sha256sum -c SHA256SUMS` on Linux or compare `Get-FileHash -Algorithm SHA256 .\\octagon-sync-gui.exe` with SHA256SUMS on Windows. A checksum detects corruption or a mismatch with the artifact's manifest; it is not a signature, independent proof of trust, or proof of reproducibility. Build from source with the included Cargo.lock and compiler information for further review. No public production release has been made.
+[GitHub Releases](https://github.com/143kmh/143-octagon-sync/releases) is the
+destination for versioned public downloads **after a reviewed release is
+published**. Actions artifacts are preview/test downloads, not stable releases.
+For a published release, use its Windows x64 ZIP or Linux x64 tar.gz; compare the
+archive against the release's `SHA256SUMS` (Linux: `sha256sum -c SHA256SUMS`;
+Windows: `Get-FileHash -Algorithm SHA256 .\\octagon-sync-windows-x64.zip`).
+Each archive also has checksums for its own contents. These hashes do not
+constitute a code signature or an independent security audit.
 
-## Roadmap
+## Privacy boundaries
 
-- Extend the successful Normal before/after append experiment to more game versions and scenarios; verify Ranked schema and filename identity; strengthen integrity checks before enabling automatic scoring.
-- Verify Windows/Linux tray behavior on real desktops, add dry-run preview. Graphical folder selection, consent, start/stop and tray menu are implemented.
-- Evaluate optional local log export, stronger file identity and explicit approval for any Ranked support. Current log is in memory only.
-- Commit generated Cargo.lock, verify Windows/Linux operation and publish versioned releases only after audit. Checksummed preview artifacts are implemented.
+- Discovery uses the known Steam locations, direct candidate paths and at most
+  512 KiB of the selected Steam directory's `libraryfolders.vdf`, with up to
+  64 listed library roots per config. It does not scan trees, Steam accounts,
+  game processes, arbitrary JSON, or Ranked directories.
+- Uploads use the consented Normal directory capability, direct manifest names,
+  bounded JSON, automatic history field validation, no redirects or proxy
+  discovery, and fixed HTTPS endpoint `https://143aim.club/api/octagon/desktop`.
+  Game file metadata are editable, not proof of identity. Do not use a folder
+  under concurrent hostile control. A platform-specific race audit is pending.
+- Automatic history snapshots contain only the allowed score/date/stat fields
+  for the expected files, not filesystem paths or unrelated columns; there is
+  no telemetry. Raw manual evidence can be read by league reviewers; do not
+  upload private or unrelated JSON. The token is not written to application
+  files, process arguments or the terminal. Optional persistence uses Windows
+  Credential Manager or Linux Secret Service.
+- Server-side authentication, match eligibility, deadlines, scoring, review
+  and deduplication remain authoritative.
 
-MIT. No private website source is included.
+See [the release checklist](docs/release-checklist.md) for what must be verified
+before distributing a stable build. MIT.
