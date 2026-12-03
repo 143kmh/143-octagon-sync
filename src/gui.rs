@@ -1,10 +1,10 @@
 //! Optional UI. Network and history access share the CLI's scoped worker.
-use super::{normal_folder,valid_token,watch_loop,request,Manifest};
+use super::{discovery,valid_token,watch_loop,request,Manifest};
 use cap_std::{ambient_authority,fs::Dir};
 use eframe::egui;
 use reqwest::{blocking::Client,redirect::Policy};
 use serde::Deserialize;
-use std::{collections::VecDeque,path::Path,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},thread,time::Duration};
+use std::{collections::VecDeque,path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},thread,time::Duration};
 use base64::Engine;
 #[cfg(windows)]
 #[path="tray.rs"]
@@ -37,7 +37,8 @@ enum Event {
     Manifest(Manifest), Finished, InvalidToken,
 }
 struct App {
-    folder:String, token_input:String, token:Option<String>, remember:bool, consent:bool,
+    folder:Option<PathBuf>, candidates:Vec<PathBuf>, scanning:Option<mpsc::Receiver<Vec<PathBuf>>>,
+    token_input:String, token:Option<String>, remember:bool, consent:bool,
     manifest:Option<Manifest>, avatar:Option<egui::TextureHandle>,
     log:VecDeque<String>, receiver:Option<mpsc::Receiver<Event>>,
     stop:Arc<AtomicBool>, syncing:bool, stopping:bool,
@@ -46,7 +47,8 @@ struct App {
 }
 impl Default for App {
     fn default()->Self{
-        Self{folder:String::new(),token_input:String::new(),token:None,remember:true,consent:false,
+        Self{folder:None,candidates:Vec::new(),scanning:None,
+            token_input:String::new(),token:None,remember:false,consent:false,
             manifest:None,avatar:None,log:VecDeque::new(),receiver:None,
             stop:Arc::new(AtomicBool::new(false)),syncing:false,stopping:false,
             #[cfg(any(windows,target_os="linux"))]
@@ -88,11 +90,51 @@ impl App {
             let _=tx.send(Event::Finished);
         });
     }
+    fn find_folders(&mut self, root:Option<PathBuf>){
+        if self.scanning.is_some(){return;}
+        self.consent=false;
+        self.folder=None;
+        self.candidates.clear();
+        let (tx,rx)=mpsc::channel();
+        self.scanning=Some(rx);
+        thread::spawn(move||{
+            let paths=match root{
+                Some(root)=>discovery::find_from(&root),
+                None=>discovery::discover(),
+            };
+            let _=tx.send(paths);
+        });
+    }
+    fn drain_folders(&mut self){
+        let Some(result)=self.scanning.as_ref().map(|rx|rx.try_recv()) else{return;};
+        match result{
+            Ok(paths)=>{
+                self.scanning=None;
+                match paths.as_slice(){
+                    [only]=>self.folder=Some(only.clone()),
+                    []=>self.line("Aimbeast Normal folder not found; choose your Steam library or Aimbeast folder.".into()),
+                    _=>self.line("Multiple Aimbeast installations found; select the one you use.".into()),
+                }
+                self.candidates=paths;
+            }
+            Err(mpsc::TryRecvError::Disconnected)=>{
+                self.scanning=None;
+                self.line("Folder discovery stopped; choose the Steam or Aimbeast folder.".into());
+            }
+            Err(mpsc::TryRecvError::Empty)=>{}
+        }
+    }
     fn start(&mut self){
         if self.receiver.is_some()||!self.consent{return;}
         let Some(token)=self.token.clone() else{return;};
-        if !normal_folder(Path::new(self.folder.trim())){self.line("Choose Trainer/Statistics/Normal.".into());return;}
-        let dir=match Dir::open_ambient_dir(self.folder.trim(),ambient_authority()){
+        let Some(folder)=self.folder.clone() else{return;};
+        if discovery::canonical_normal(&folder).as_ref()!=Some(&folder){
+            self.folder=None;
+            self.consent=false;
+            self.line("The Normal folder moved or changed. Choose it again.".into());
+            return;
+        }
+        let dir=match Dir::open_ambient_dir(&folder,ambient_authority()){
             Ok(d)=>d,Err(_)=>{self.line("Cannot open selected directory.".into());return;}
         };
         let (tx,rx)=mpsc::channel();let tx2=tx.clone();
@@ -147,6 +189,7 @@ impl Drop for App{fn drop(&mut self){self.stop.store(true,Ordering::Relaxed);}}
 impl eframe::App for App{
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
         self.drain(ctx);
+        self.drain_folders();
         #[cfg(any(windows,target_os="linux"))]
         if let Some(tray)=&self.tray {
             if tray.quit.swap(false,Ordering::Relaxed){ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;}
@@ -154,11 +197,11 @@ impl eframe::App for App{
         }
         if self.syncing&&self.stop.load(Ordering::Relaxed){self.stopping=true;}
         let active=self.receiver.is_some();
-        if active{ctx.request_repaint_after(Duration::from_millis(250));}
+        if active||self.scanning.is_some(){ctx.request_repaint_after(Duration::from_millis(250));}
         egui::CentralPanel::default().show(ctx,|ui|{
             ui.horizontal(|ui|{
                 ui.heading(egui::RichText::new("143 OCTAGON").color(egui::Color32::from_rgb(207,174,105)).strong().size(23.0));
-                ui.label(egui::RichText::new("SYNC / PREVIEW").small().weak());
+                ui.label(egui::RichText::new(concat!("SYNC / ",env!("CARGO_PKG_VERSION"))).small().weak());
             });
             ui.label(if self.stopping{"STOPPING"}else if self.syncing{"SYNC ACTIVE"}else if active{"CONNECTING"}else if self.token.is_some(){"CONNECTED · sync stopped"}else{"OFFLINE"});
             ui.separator();
@@ -195,17 +238,35 @@ impl eframe::App for App{
                 });
             }
             ui.separator();
-            ui.add_enabled_ui(!active,|ui|{
-                ui.label("Aimbeast / Trainer / Statistics / Normal");
+            ui.label("Aimbeast Normal history");
+            if self.scanning.is_some(){ui.label("Looking for Aimbeast in Steam libraries…");}
+            ui.add_enabled_ui(!active&&self.scanning.is_none(),|ui|{
                 ui.horizontal(|ui|{
-                    if ui.add(egui::TextEdit::singleline(&mut self.folder).desired_width((ui.available_width()-84.0).max(120.0))).changed(){self.consent=false;}
-                    if ui.button("Browse…").clicked(){if let Some(p)=rfd::FileDialog::new().pick_folder(){self.folder=p.to_string_lossy().into_owned();self.consent=false;}}
+                    if ui.button("Find Aimbeast").clicked(){self.find_folders(None);}
+                    if ui.button("Choose Steam or Aimbeast folder…").clicked(){
+                        if let Some(p)=rfd::FileDialog::new().pick_folder(){self.find_folders(Some(p));}
+                    }
                 });
-                ui.label("Only server-listed Normal files. Entire changed histories go to 143aim.club. No game access or telemetry.");
-                ui.checkbox(&mut self.consent,"I authorize these uploads from the selected folder.");
+                if self.candidates.len()>1{
+                    let select_label=self.folder.as_ref().map(|p|p.display().to_string())
+                        .unwrap_or_else(||"Select the installation you use".into());
+                    egui::ComboBox::from_id_salt("normal_history_folder")
+                        .width(ui.available_width().min(520.0))
+                        .selected_text(select_label)
+                        .show_ui(ui,|ui|{
+                            for path in &self.candidates{
+                                if ui.selectable_label(self.folder.as_ref()==Some(path),path.display().to_string()).clicked(){
+                                    self.folder=Some(path.clone());self.consent=false;
+                                }
+                            }
+                        });
+                }
+                if let Some(folder)=&self.folder{ui.label(folder.display().to_string());}
+                ui.label("Only current match Normal histories are sent to 143aim.club. Ranked history is not read.");
+                ui.add_enabled(self.folder.is_some(),egui::Checkbox::new(&mut self.consent,"Allow synchronization from this Normal folder"));
             });
             ui.horizontal(|ui|{
-                if ui.add_enabled(!active&&self.token.is_some()&&self.consent,egui::Button::new("START SYNC")).clicked(){self.start();}
+                if ui.add_enabled(!active&&self.token.is_some()&&self.folder.is_some()&&self.consent,egui::Button::new("START SYNC")).clicked(){self.start();}
                 if ui.add_enabled(self.syncing&&!self.stopping,egui::Button::new("STOP")).clicked(){self.stop.store(true,Ordering::Relaxed);self.stopping=true;}
                 #[cfg(any(windows,target_os="linux"))]
                 if self.tray.is_some()&&ui.button("Minimize").clicked(){ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));}
@@ -225,6 +286,6 @@ pub fn launch()->eframe::Result<()>{
         match tray::Tray::new(&cc.egui_ctx,app.stop.clone()){
             Ok(t)=>app.tray=Some(t),Err(_)=>app.line("Notification area unavailable; normal window mode.".into()),
         }
-        app.connect(true);Ok(Box::new(app))
+        app.find_folders(None);app.connect(true);Ok(Box::new(app))
     }))
 }

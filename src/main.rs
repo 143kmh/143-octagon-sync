@@ -1,4 +1,5 @@
-//! Explicitly selected run files only. No background tasks, telemetry, or game hooks.
+//! User-authorized run synchronization. No telemetry, startup persistence or game hooks.
+mod discovery;
 use cap_std::{ambient_authority, fs::Dir};
 use reqwest::{blocking::Client, redirect::Policy};
 use serde::{Deserialize, Serialize};
@@ -193,10 +194,35 @@ fn watch(dir: &Dir, match_id: Option<&str>) -> Result<()> {
     watch_loop(dir, match_id, token, &stop, |line| println!("{line}"), |_| {})
 }
 
-fn normal_folder(folder: &Path) -> bool {
-    folder.file_name().and_then(|n|n.to_str()) == Some("Normal")
-        && folder.parent().and_then(|p|p.file_name()).and_then(|n|n.to_str()) == Some("Statistics")
-        && folder.parent().and_then(Path::parent).and_then(|p|p.file_name()).and_then(|n|n.to_str()) == Some("Trainer")
+fn normal_candidates(folder: Option<&str>) -> Vec<std::path::PathBuf> {
+    match folder {
+        Some(folder) => discovery::find_from(Path::new(folder)),
+        None => discovery::discover(),
+    }
+}
+
+fn locate(folder: Option<&str>) -> Result<()> {
+    let candidates = normal_candidates(folder);
+    if candidates.is_empty() {
+        return Err("No Aimbeast Normal history folder found. Supply your Steam or Aimbeast folder.".into());
+    }
+    for path in candidates { println!("{}", path.display()); }
+    Ok(())
+}
+
+fn start_watch(folder: Option<&str>, match_id: Option<&str>) -> Result<()> {
+    if match_id.is_some_and(|id| !valid_match(id)) { return Err("Invalid match ID".into()); }
+    let candidates = normal_candidates(folder);
+    let [selected] = &candidates[..] else {
+        return Err(if candidates.is_empty() {
+            "No Aimbeast Normal history folder found. Select your Steam or Aimbeast folder."
+        } else {
+            "Multiple Aimbeast installations found. Run locate and pass the exact Normal folder to watch."
+        }.into());
+    };
+    let dir = Dir::open_ambient_dir(selected, ambient_authority())?;
+    println!("Normal history folder: {}", selected.display());
+    watch(&dir, match_id)
 }
 
 // Shared CLI/GUI worker. All filesystem reads are constrained to the explicit
@@ -268,7 +294,7 @@ fn watch_loop(dir: &Dir, match_id: Option<&str>, token: &str,
 }
 
 fn usage() {
-    eprintln!("143 Octagon Sync (preview)\n  octagon-sync list <folder>\n  octagon-sync submit <folder> <match-id> <file.json> [file.json ...]\n\nWatch: octagon-sync watch <Statistics/Normal> [match-id]\nSelect only the dedicated run-results folder.");
+    eprintln!("143 Octagon Sync\n  octagon-sync locate [Steam/Aimbeast/Normal folder]\n  octagon-sync watch [Steam/Aimbeast/Normal folder] [match-id]\n\nAdvanced manual mode:\n  octagon-sync list <folder>\n  octagon-sync submit <folder> <match-id> <file.json> [file.json ...]");
 }
 
 fn run() -> Result<()> {
@@ -278,19 +304,11 @@ fn run() -> Result<()> {
             let dir = Dir::open_ambient_dir(folder, ambient_authority())?;
             list(&dir)
         }
-        [cmd, folder] if cmd == "watch" => {
-            if !normal_folder(Path::new(folder)){return Err("Choose Aimbeast Trainer/Statistics/Normal".into());}
-            let dir=Dir::open_ambient_dir(folder,ambient_authority())?;
-            watch(&dir,None)
-        }
-        [cmd, folder, match_id] if cmd == "watch" => {
-            let p = Path::new(folder);
-            if !valid_match(match_id) || !normal_folder(p) {
-                return Err("Choose Aimbeast Trainer/Statistics/Normal and a valid match ID".into());
-            }
-            let dir = Dir::open_ambient_dir(folder, ambient_authority())?;
-            watch(&dir, Some(match_id))
-        }
+        [cmd] if cmd == "locate" => locate(None),
+        [cmd, folder] if cmd == "locate" => locate(Some(folder)),
+        [cmd] if cmd == "watch" => start_watch(None, None),
+        [cmd, folder] if cmd == "watch" => start_watch(Some(folder), None),
+        [cmd, folder, match_id] if cmd == "watch" => start_watch(Some(folder), Some(match_id)),
         [cmd, folder, match_id, names @ ..] if cmd == "submit" => {
             if !valid_match(match_id) || names.is_empty() || names.len() > MAX_FILES {
                 return Err("Provide a match ID and 1–10 JSON filenames".into());

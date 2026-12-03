@@ -1,6 +1,6 @@
 [package]
 name = "octagon-sync"
-version = "0.1.0-preview"
+version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Explicit local run evidence uploader for 143 Octagon"

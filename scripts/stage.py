@@ -24,7 +24,7 @@ shutil.copyfile("LICENSE", target / "LICENSE")
     "Source: " + subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     + "\nPlatform: " + platform.system() + " " + platform.machine()
     + "\nVariant: " + variant
-    + "\n" + subprocess.check_output(["rustc", "+stable", "-Vv"], text=True),
+    + "\n" + subprocess.check_output(["rustc", "+1.100.1", "-Vv"], text=True),
     encoding="utf-8",
 )
 lines = []
