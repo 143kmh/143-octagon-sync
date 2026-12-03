@@ -1,0 +1,25 @@
+name: Build and test preview
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable test
+      - run: cargo +stable build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: octagon-sync-${{ matrix.os }}-preview
+          path: |
+            target/release/octagon-sync
+            target/release/octagon-sync.exe
+          if-no-files-found: error
