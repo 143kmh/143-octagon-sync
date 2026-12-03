@@ -9,6 +9,9 @@ use base64::Engine;
 #[cfg(windows)]
 #[path="tray.rs"]
 mod tray;
+#[cfg(target_os="linux")]
+#[path="tray_linux.rs"]
+mod tray;
 
 const SERVICE:&str="143 Octagon Sync";
 const ACCOUNT:&str="personal-sync-token";
@@ -38,7 +41,7 @@ struct App {
     manifest:Option<Manifest>, avatar:Option<egui::TextureHandle>,
     log:VecDeque<String>, receiver:Option<mpsc::Receiver<Event>>,
     stop:Arc<AtomicBool>, syncing:bool, stopping:bool,
-    #[cfg(windows)]
+    #[cfg(any(windows,target_os="linux"))]
     tray:Option<tray::Tray>,
 }
 impl Default for App {
@@ -46,7 +49,7 @@ impl Default for App {
         Self{folder:String::new(),token_input:String::new(),token:None,remember:true,consent:false,
             manifest:None,avatar:None,log:VecDeque::new(),receiver:None,
             stop:Arc::new(AtomicBool::new(false)),syncing:false,stopping:false,
-            #[cfg(windows)]
+            #[cfg(any(windows,target_os="linux"))]
             tray:None}
     }
 }
@@ -144,7 +147,7 @@ impl Drop for App{fn drop(&mut self){self.stop.store(true,Ordering::Relaxed);}}
 impl eframe::App for App{
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
         self.drain(ctx);
-        #[cfg(windows)]
+        #[cfg(any(windows,target_os="linux"))]
         if let Some(tray)=&self.tray {
             if tray.quit.swap(false,Ordering::Relaxed){ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;}
             if tray.show.swap(false,Ordering::Relaxed){ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));ctx.send_viewport_cmd(egui::ViewportCommand::Focus);}
@@ -204,7 +207,7 @@ impl eframe::App for App{
             ui.horizontal(|ui|{
                 if ui.add_enabled(!active&&self.token.is_some()&&self.consent,egui::Button::new("START SYNC")).clicked(){self.start();}
                 if ui.add_enabled(self.syncing&&!self.stopping,egui::Button::new("STOP")).clicked(){self.stop.store(true,Ordering::Relaxed);self.stopping=true;}
-                #[cfg(windows)]
+                #[cfg(any(windows,target_os="linux"))]
                 if self.tray.is_some()&&ui.button("Minimize").clicked(){ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));}
                 if ui.button("Clear log").clicked(){self.log.clear();}
             });
@@ -218,7 +221,7 @@ pub fn launch()->eframe::Result<()>{
     eframe::run_native("143 Octagon Sync",options,Box::new(|cc|{
         let mut v=egui::Visuals::dark();v.panel_fill=egui::Color32::from_rgb(20,19,23);v.selection.bg_fill=egui::Color32::from_rgb(106,84,48);cc.egui_ctx.set_visuals(v);
         let mut app=App::default();
-        #[cfg(windows)]
+        #[cfg(any(windows,target_os="linux"))]
         match tray::Tray::new(&cc.egui_ctx,app.stop.clone()){
             Ok(t)=>app.tray=Some(t),Err(_)=>app.line("Notification area unavailable; normal window mode.".into()),
         }
