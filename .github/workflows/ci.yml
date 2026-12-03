@@ -14,11 +14,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal
+      - name: Linux native GUI build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxinerama-dev
       - run: cargo +stable test
       - run: cargo +stable build --release
       - uses: actions/upload-artifact@v4
         with:
-          name: octagon-sync-${{ matrix.os }}-preview
+          name: octagon-sync-${{ matrix.os }}-cli-preview
+          path: |
+            target/release/octagon-sync
+            target/release/octagon-sync.exe
+          if-no-files-found: error
+      - run: cargo +stable test --features gui
+      - run: cargo +stable build --release --features gui
+      - uses: actions/upload-artifact@v4
+        with:
+          name: octagon-sync-${{ matrix.os }}-gui-preview
           path: |
             target/release/octagon-sync
             target/release/octagon-sync.exe
