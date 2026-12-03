@@ -44,27 +44,29 @@ fn valid_json(raw: &str) -> bool {
 
 // Validate before transmission, not merely on the server: even an unexpected
 // server-listed filename must not cause arbitrary config JSON to leave the PC.
-fn valid_history(raw: &str) -> bool {
+fn normalized_history(raw: &str) -> Option<String> {
     const FIELDS: [&str;10] = ["Date","Score","ExtraScore","Accuracy","CriticalRate",
         "Damage","Kills","TTK","TBK","DistanceTraveled"];
     let Ok(serde_json::Value::Object(obj)) =
         serde_json::from_str::<serde_json::Value>(raw.strip_prefix('\u{feff}').unwrap_or(raw))
-        else {return false;};
-    if obj.len()!=FIELDS.len(){return false;}
-    let Some(dates)=obj.get("Date").and_then(|v|v.as_array()) else{return false;};
-    if dates.len()>20000{return false;}
+        else {return None;};
+    if obj.len()!=FIELDS.len(){return None;}
+    let Some(dates)=obj.get("Date").and_then(|v|v.as_array()) else{return None;};
+    if dates.len()>20000{return None;}
     for date in dates {
-        let Some(date)=date.as_str() else{return false;};
+        let Some(date)=date.as_str() else{return None;};
         let parts:Vec<_>=date.split('/').collect();
         if parts.len()!=3 || !(1..=2).contains(&parts[0].len()) ||
             !(1..=2).contains(&parts[1].len()) || parts[2].len()!=4 ||
-            parts.iter().any(|p| !p.bytes().all(|b|b.is_ascii_digit())) {return false;}
+            parts.iter().any(|p| !p.bytes().all(|b|b.is_ascii_digit())) {return None;}
     }
     for field in &FIELDS[1..]{
-        let Some(values)=obj.get(*field).and_then(|v|v.as_array()) else{return false;};
-        if values.len()!=dates.len() || values.iter().any(|v|v.as_f64().map_or(true,|n|!n.is_finite() || (*field=="Score"&&n<0.0))){return false;}
+        let Some(values)=obj.get(*field).and_then(|v|v.as_array()) else{return None;};
+        if values.len()!=dates.len() || values.iter().any(|v|v.as_f64().map_or(true,|n|!n.is_finite() || (*field=="Score"&&n<0.0))){return None;}
     }
-    true
+    // Re-encode the validated object. Duplicate keys, formatting and hidden
+    // unvalidated text from the original input cannot be transmitted.
+    serde_json::to_string(&obj).ok()
 }
 
 fn decode_history(data: Vec<u8>) -> Result<String> {
@@ -227,22 +229,23 @@ fn watch_loop(dir: &Dir, match_id: Option<&str>, token: &str,
                         Ok(f) => f,
                         Err(_) => { if waiting.insert(key) { log(format!("Waiting for readable history: {}", t.filename)); } continue; }
                     };
-                    if !valid_history(&file.raw) {
+                    let Some(raw) = normalized_history(&file.raw) else {
                         if waiting.insert(key) { log(format!("Rejected non-Aimbeast history: {}", t.filename)); }
                         continue;
-                    }
+                    };
                     waiting.remove(&key);
-                    if last.get(&key) == Some(&file.raw) { continue; }
+                    if last.get(&key) == Some(&raw) { continue; }
                     if stop.load(Ordering::Relaxed) { break; }
-                    log(format!("Uploading {} ({} bytes)", t.filename, file.raw.len()));
+                    if raw.len()>MAX_FILE {continue;}
+                    log(format!("Uploading {} ({} bytes)", t.filename, raw.len()));
                     let result = request::<Observation>(&client, token, &serde_json::json!({
                         "action":"observe","matchId":active_id,"slot":t.slot,"revision":t.revision,
-                        "filename":file.filename,"raw":file.raw
+                        "filename":file.filename,"raw":raw
                     }));
                     match result {
                         Ok(o) => {
                             log(format!("{}: {} · {} new runs · score {}",t.filename,o.state,o.new_runs,o.score.as_deref().unwrap_or("—")));
-                            last.insert(key,file.raw);
+                            last.insert(key,raw);
                         }
                         Err(e) => {
                             if e.to_string().starts_with("HTTP 401") { return Err("Token expired or revoked".into()); }
@@ -347,15 +350,17 @@ mod tests {
     fn automatic_history_validation() {
         let sample = serde_json::json!({"Date":["3/12/2026"],"Score":[883],"ExtraScore":[0],"Accuracy":[75],
             "CriticalRate":[0],"Damage":[510],"Kills":[102],"TTK":[0],"TBK":[1.165924],"DistanceTraveled":[0]});
-        assert!(valid_history(&sample.to_string()));
+        assert!(normalized_history(&sample.to_string()).is_some());
         let mut bad=sample.clone();
         bad["Secret"]=serde_json::json!("not allowed");
-        assert!(!valid_history(&bad.to_string()));
+        assert!(normalized_history(&bad.to_string()).is_none());
         bad=sample.clone();bad["Score"]=serde_json::json!([883,854]);
-        assert!(!valid_history(&bad.to_string()));
+        assert!(normalized_history(&bad.to_string()).is_none());
         bad=sample.clone();bad["Date"]=serde_json::json!(["token"]);
-        assert!(!valid_history(&bad.to_string()));
-        assert!(!valid_history(r#"{"password":"private"}"#));
+        assert!(normalized_history(&bad.to_string()).is_none());
+        assert!(normalized_history(r#"{"password":"private"}"#).is_none());
+        let duplicate=format!("{{\"Date\":\"private text\",{}", &sample.to_string()[1..]);
+        assert!(!normalized_history(&duplicate).unwrap().contains("private text"));
     }
     #[test]
     fn utf16_history() {
