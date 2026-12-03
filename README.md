@@ -2,7 +2,7 @@
 
 Optional, open-source local evidence uploader for Aimbeast and 143 Octagon. If a qualifying PB is detected by the website, you do not need this program.
 
-**Not a release.** The observed Aimbeast files are UTF-16 LE JSON objects containing parallel arrays of attempts, with date-only labels and no Steam or task ID. The preview supports manual uploads and a foreground watch mode; production endpoint and real append behavior still require verification. No tray, automatic startup, or updater yet. Automatic score acceptance is disabled by default on the server. CI is provided for Windows and Linux. Commit the generated Cargo.lock after the first successful dependency resolution before distributing binaries, and switch release builds to `--locked`.
+**Not a release.** The observed Aimbeast files are UTF-16 LE JSON objects containing parallel arrays of attempts, with date-only labels and no Steam or task ID. The preview supports manual uploads and a foreground watch mode; real before/after append behavior has been confirmed for one Normal scenario; the production endpoint still requires verification. No tray, automatic startup, or updater yet. Automatic score acceptance is disabled by default on the server. CI is provided for Windows and Linux. Commit the generated Cargo.lock after the first successful dependency resolution before distributing binaries, and switch release builds to `--locked`.
 
 ## Build from source
 
@@ -59,7 +59,7 @@ Give your AI agent this repository and ask it to enumerate all filesystem reads/
 
 ## Roadmap
 
-- Verify actual append ordering using before/after files, Ranked schema and filename identity; strengthen integrity checks before enabling automatic scoring.
+- Extend the successful Normal before/after append experiment to more game versions and scenarios; verify Ranked schema and filename identity; strengthen integrity checks before enabling automatic scoring.
 - Add a tiny tray UI and explicit folder permission, dry-run preview, and start/stop control.
 - Add persistent UI transmission log, stronger file identity and explicit approval for any Ranked support.
 - Verify Windows/Linux operation, lock dependencies, and produce versioned checksummed release artifacts.
