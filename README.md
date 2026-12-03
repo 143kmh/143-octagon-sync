@@ -2,7 +2,7 @@
 
 Optional, open-source local evidence uploader for Aimbeast and 143 Octagon. If a qualifying PB is detected by the website, you do not need this program.
 
-**Not a release.** The observed Aimbeast files are UTF-16 LE JSON objects containing parallel arrays of attempts, with date-only labels and no Steam or task ID. The preview supports manual uploads, a foreground watch mode and an optional native graphical window; real before/after append behavior has been confirmed for one Normal scenario; the production endpoint still requires verification. No tray, automatic startup, or updater yet. Automatic score acceptance is disabled by default on the server. CI is provided for Windows and Linux. Before distributing production binaries, commit Cargo.lock and use `--locked` in release builds.
+**Not a release.** The observed Aimbeast files are UTF-16 LE JSON objects containing parallel arrays of attempts, with date-only labels and no Steam or task ID. The preview supports manual uploads, a foreground watch mode and an optional native graphical window; real before/after append behavior has been confirmed for one Normal scenario; the production endpoint still requires verification. Optional Windows and Linux tray controls are implemented; no automatic startup or updater. Automatic score acceptance is disabled by default on the server. CI is provided for Windows and Linux. Before distributing production binaries, commit Cargo.lock and use `--locked` in release builds.
 
 ## Build from source
 
@@ -14,11 +14,11 @@ cargo build --release
 cargo build --release --features gui
 ```
 
-The executable is `target/release/octagon-sync.exe` on Windows, `target/release/octagon-sync` on Linux. GitHub Actions builds preview artifacts (not signed releases). Do not distribute them as production-ready until audited.
+The executable is `target/release/octagon-sync.exe` on Windows, `target/release/octagon-sync` on Linux. GitHub Actions builds preview artifacts (not signed releases) with SHA256SUMS, BUILD.txt (source commit, platform, Rust compiler), and the exact Cargo.lock used for that build. CI uses --locked once the lock has been generated. Until Cargo.lock is committed, separate runners can resolve different dependencies. Do not distribute them as production-ready until audited.
 
 ## Graphical preview
 
-Run `cargo run --features gui` with no arguments, or start the GUI build executable without arguments. Create your personal token in My Fight → Octagon Sync, paste it once, and press CONNECT. Optionally remember it in the native credential vault. The app displays your nickname, avatar (supported Steam JPEGs), belt, Elo and current fight. Select the dedicated Trainer/Statistics/Normal directory, read the upload disclosure and explicitly enable consent, then press START SYNC. The active session discovers the next fight and updated scenarios automatically. STOP prevents subsequent uploads after the current request finishes. The window remains open; there is no tray or startup persistence. The on-screen session log retains the last 200 messages in memory, not on disk. The folder and upload consent are not persisted. With Remember enabled the personal token is stored in Windows Credential Manager or Linux Secret Service, never a plaintext config. On restart the client attempts to reconnect using that credential; uploading still requires explicit folder selection and consent. Disconnect / forget removes the local credential; revoke the token on the website to invalidate it everywhere. Closing the window exits the process.
+Run `cargo run --features gui` with no arguments, or start the GUI build executable without arguments. Create your personal token in My Fight → Octagon Sync, paste it once, and press CONNECT. Optionally remember it in the native credential vault. The app displays your nickname, avatar (supported Steam JPEGs), belt, Elo and current fight. Select the dedicated Trainer/Statistics/Normal directory, read the upload disclosure and explicitly enable consent, then press START SYNC. The active session discovers the next fight and updated scenarios automatically. STOP prevents subsequent uploads after the current request finishes. On Windows and Linux desktops with StatusNotifierItem support the tray has Open, Stop synchronization and Quit. The window can be minimized; it remains recoverable from the taskbar. No background persistence after closing. If tray creation fails, normal window mode is retained. The on-screen session log retains the last 200 messages in memory, not on disk. The folder and upload consent are not persisted. With Remember enabled the personal token is stored in Windows Credential Manager or Linux Secret Service, never a plaintext config. On restart the client attempts to reconnect using that credential; uploading still requires explicit folder selection and consent. Disconnect / forget removes the local credential; revoke the token on the website to invalidate it everywhere. Closing the window exits the process.
 
 The UI is optional; the CLI build does not compile eframe or rfd. Linux GUI uses native windowing and the desktop file-picker portal, which may require the corresponding desktop service. GUI builds have more dependencies and a larger binary than CLI builds. Neither variant has completed an independent security audit.
 
@@ -64,11 +64,15 @@ After WATCH confirmation and a hidden token prompt, the client polls the site's 
 
 Give your AI agent this repository and ask it to enumerate all filesystem reads/writes, outbound requests, secrets handling, dependencies, CI permissions, and any gaps between the privacy claims and implementation. Inspect dependencies too. Source visibility alone is not proof that any downloaded binary corresponds to it; build from source or verify a future reproducible release.
 
+## Verify a preview artifact
+
+Use only the artifact from the matching GitHub Actions run and source commit. Unpack it and verify `sha256sum -c SHA256SUMS` on Linux or compare `Get-FileHash -Algorithm SHA256 .\\octagon-sync-gui.exe` with SHA256SUMS on Windows. A checksum detects corruption or a mismatch with the artifact's manifest; it is not a signature, independent proof of trust, or proof of reproducibility. Build from source with the included Cargo.lock and compiler information for further review. No public production release has been made.
+
 ## Roadmap
 
 - Extend the successful Normal before/after append experiment to more game versions and scenarios; verify Ranked schema and filename identity; strengthen integrity checks before enabling automatic scoring.
-- Add optional system tray and dry-run preview; graphical folder selection, consent, and start/stop control are implemented.
+- Verify Windows/Linux tray behavior on real desktops, add dry-run preview. Graphical folder selection, consent, start/stop and tray menu are implemented.
 - Evaluate optional local log export, stronger file identity and explicit approval for any Ranked support. Current log is in memory only.
-- Verify Windows/Linux operation, lock dependencies, and produce versioned checksummed release artifacts.
+- Commit generated Cargo.lock, verify Windows/Linux operation and publish versioned releases only after audit. Checksummed preview artifacts are implemented.
 
 MIT. No private website source is included.
