@@ -120,9 +120,18 @@ fn upload(match_id: &str, files: &[RunFile]) -> Result<Receipt> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-#[derive(Deserialize)]
-struct Manifest { targets: Vec<Target> }
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
+#[serde(rename_all="camelCase")]
+struct Profile { nickname:String, elo:Option<i32>, division:Option<String>, status:String, avatar_key:Option<String> }
+#[derive(Deserialize, Clone)]
+struct Opponent { nickname:String }
+#[derive(Deserialize, Clone)]
+struct Scenario { slot:u8, name:String, category:String, score:Option<String>, baseline:bool }
+#[derive(Deserialize, Clone)]
+struct Fight { id:String, week:u32, state:String, cutoff:String, opponents:Vec<Opponent>, scenarios:Vec<Scenario> }
+#[derive(Deserialize, Clone)]
+struct Manifest { profile:Profile, #[serde(rename="match")] fight:Option<Fight>, targets:Vec<Target> }
+#[derive(Deserialize, Clone)]
 struct Target { slot: u8, revision: u32, filename: String, board: String }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -136,12 +145,12 @@ fn request<T: serde::de::DeserializeOwned>(
     let status = r.status();
     if !status.is_success() { return Err(format!("HTTP {status}").into()); }
     let mut bytes = Vec::new();
-    r.take(65537).read_to_end(&mut bytes)?;
-    if bytes.len() > 65536 { return Err("Unexpected response size".into()); }
+    r.take(131073).read_to_end(&mut bytes)?;
+    if bytes.len() > 131072 { return Err("Unexpected response size".into()); }
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn watch(dir: &Dir, match_id: &str) -> Result<()> {
+fn watch(dir: &Dir, match_id: Option<&str>) -> Result<()> {
     println!("Watch mode: only server-listed direct JSON filenames in the chosen Normal folder.");
     println!("Entire matching history is sent to {} when changed. First snapshot is a baseline.", ENDPOINT);
     println!("No unrelated files, no recursive scan. Stop with Ctrl+C. Editable JSON is not proof of identity.");
@@ -154,7 +163,7 @@ fn watch(dir: &Dir, match_id: &str) -> Result<()> {
     let token = token.trim();
     if !valid_token(token) { return Err("Invalid upload token".into()); }
     let stop = std::sync::atomic::AtomicBool::new(false);
-    watch_loop(dir, match_id, token, &stop, |line| println!("{line}"))
+    watch_loop(dir, match_id, token, &stop, |line| println!("{line}"), |_| {})
 }
 
 fn normal_folder(folder: &Path) -> bool {
@@ -165,17 +174,24 @@ fn normal_folder(folder: &Path) -> bool {
 
 // Shared CLI/GUI worker. All filesystem reads are constrained to the explicit
 // directory capability; the network destination is fixed in request().
-fn watch_loop(dir: &Dir, match_id: &str, token: &str,
-              stop: &std::sync::atomic::AtomicBool, mut log: impl FnMut(String)) -> Result<()> {
+fn watch_loop(dir: &Dir, match_id: Option<&str>, token: &str,
+              stop: &std::sync::atomic::AtomicBool, mut log: impl FnMut(String), mut update:impl FnMut(&Manifest)) -> Result<()> {
     use std::sync::atomic::Ordering;
     let client = Client::builder().https_only(true).redirect(Policy::none()).no_proxy()
         .timeout(Duration::from_secs(15)).build()?;
     let mut last: std::collections::HashMap<(u8,u32,String), String> = Default::default();
     let mut waiting = std::collections::HashSet::new();
+    let mut current_match:Option<String>=None;
     while !stop.load(Ordering::Relaxed) {
-        match request::<Manifest>(&client, token, &serde_json::json!({"action":"manifest","matchId":match_id})) {
+        let body=match match_id {Some(id)=>serde_json::json!({"action":"manifest","matchId":id}),None=>serde_json::json!({"action":"manifest"})};
+        match request::<Manifest>(&client, token, &body) {
             Ok(manifest) => {
                 if manifest.targets.len() > 3 { return Err("Unexpected manifest size".into()); }
+                update(&manifest);
+                let new_id=manifest.fight.as_ref().map(|m|m.id.clone());
+                if current_match!=new_id {last.clear();waiting.clear();current_match=new_id.clone();log(match &new_id {Some(_)=>"Current fight updated".into(),None=>"No active fight; idle".into()});}
+                let Some(active_id)=new_id else {for _ in 0..120 {if stop.load(Ordering::Relaxed){break;}std::thread::sleep(Duration::from_millis(250));}continue;};
+                if !valid_match(&active_id) {return Err("Invalid match from server".into());}
                 last.retain(|(slot,rev,name),_| manifest.targets.iter().any(|t|t.slot==*slot&&t.revision==*rev&&t.filename==*name));
                 for t in manifest.targets {
                     if stop.load(Ordering::Relaxed) { break; }
@@ -189,7 +205,7 @@ fn watch_loop(dir: &Dir, match_id: &str, token: &str,
                     if stop.load(Ordering::Relaxed) { break; }
                     log(format!("Uploading {} ({} bytes)", t.filename, file.raw.len()));
                     let result = request::<Observation>(&client, token, &serde_json::json!({
-                        "action":"observe","matchId":match_id,"slot":t.slot,"revision":t.revision,
+                        "action":"observe","matchId":active_id,"slot":t.slot,"revision":t.revision,
                         "filename":file.filename,"raw":file.raw
                     }));
                     match result {
@@ -218,7 +234,7 @@ fn watch_loop(dir: &Dir, match_id: &str, token: &str,
 }
 
 fn usage() {
-    eprintln!("143 Octagon Sync (preview)\n  octagon-sync list <folder>\n  octagon-sync submit <folder> <match-id> <file.json> [file.json ...]\n\nWatch: octagon-sync watch <Statistics/Normal> <match-id>\nSelect only the dedicated run-results folder.");
+    eprintln!("143 Octagon Sync (preview)\n  octagon-sync list <folder>\n  octagon-sync submit <folder> <match-id> <file.json> [file.json ...]\n\nWatch: octagon-sync watch <Statistics/Normal> [match-id]\nSelect only the dedicated run-results folder.");
 }
 
 fn run() -> Result<()> {
@@ -228,13 +244,18 @@ fn run() -> Result<()> {
             let dir = Dir::open_ambient_dir(folder, ambient_authority())?;
             list(&dir)
         }
+        [cmd, folder] if cmd == "watch" => {
+            if !normal_folder(Path::new(folder)){return Err("Choose Aimbeast Trainer/Statistics/Normal".into());}
+            let dir=Dir::open_ambient_dir(folder,ambient_authority())?;
+            watch(&dir,None)
+        }
         [cmd, folder, match_id] if cmd == "watch" => {
             let p = Path::new(folder);
             if !valid_match(match_id) || !normal_folder(p) {
                 return Err("Choose Aimbeast Trainer/Statistics/Normal and a valid match ID".into());
             }
             let dir = Dir::open_ambient_dir(folder, ambient_authority())?;
-            watch(&dir, match_id)
+            watch(&dir, Some(match_id))
         }
         [cmd, folder, match_id, names @ ..] if cmd == "submit" => {
             if !valid_match(match_id) || names.is_empty() || names.len() > MAX_FILES {
