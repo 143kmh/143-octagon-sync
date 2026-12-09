@@ -1,0 +1,29 @@
+name: Installer entrypoint check against the unchanged production binary
+on:
+  push:
+    branches: [qa/windows-installer-entry-check]
+    paths: ['.github/workflows/windows-installer-entry-check.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  smoke:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 0cb53f1574f710af4880bc62e51ecb0205c61aca
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reuse strictly the same Rust source and checked Windows GUI
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git diff --exit-code 082f853f9621227bcb60282fd6f385f9c04e32b4 HEAD -- Cargo.lock Cargo.toml src
+          gh run download 48416851820 --name octagon-sync-windows-latest-gui-preview --dir preview
+          $hash = (Get-Content preview/SHA256SUMS | Where-Object { $_.EndsWith('  octagon-sync-gui.exe') }).Split(' ')[0]
+          if ((Get-FileHash -Algorithm SHA256 preview/octagon-sync-gui.exe).Hash.ToLowerInvariant() -ne $hash) { throw 'preview hash mismatch' }
+          New-Item -Type Directory target/release | Out-Null
+          Copy-Item preview/octagon-sync-gui.exe target/release/octagon-sync.exe
+          ./scripts/windows-installer.ps1
