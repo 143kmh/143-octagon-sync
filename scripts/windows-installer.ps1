@@ -38,10 +38,8 @@ try {
     if (!(Test-Path $menu) -or (Test-Path $startup)) { throw 'Unexpected Start Menu or Startup state' }
     $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($menu)
     if ($shortcut.TargetPath -ne $installed) { throw 'Broken Start Menu shortcut' }
-    $located = & $installed locate (Join-Path $fixture 'Steam')
-    if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $located).FullName -ne (Get-Item -LiteralPath $normal).FullName) {
-        throw 'Installed executable failed to discover synthetic Aimbeast'
-    }
+    python -c 'import pathlib, subprocess, sys; located = pathlib.Path(subprocess.check_output([sys.argv[1], "locate", sys.argv[2]], text=True, timeout=15).strip()); assert located.samefile(sys.argv[3]), located' $installed (Join-Path $fixture 'Steam') $normal
+    if ($LASTEXITCODE -ne 0) { throw 'Installed executable failed to discover synthetic Aimbeast' }
     $r = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru
     if ($r.ExitCode -ne 0 -or (Test-Path $installed) -or (Test-Path $menu) -or (Test-Path "HKCU:\$registry")) {
         throw 'Uninstall did not remove all installed entry points'
