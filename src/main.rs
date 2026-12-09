@@ -302,19 +302,26 @@ fn watch_with_transport(dir: &Dir, match_id: Option<&str>, stop: &std::sync::ato
                     }));
                     match result {
                         Ok(o) => {
-                            log(format!("{}: {} · {} new runs · score {}",t.filename,o.state,o.new_runs,o.score.as_deref().unwrap_or("—")));
+                            let status=match o.state.as_str(){
+                                "BASELINE"=>"BASELINE · ready for future attempts",
+                                "OBSERVED"=>"OBSERVED · not counted by local scoring policy",
+                                "COUNTED"=>"COUNTED · accepted by server",
+                                "UNCHANGED"=>"UNCHANGED · no new attempts",
+                                _=>o.state.as_str(),
+                            };
+                            log(format!("{}: {} · {} new runs · score {}",t.filename,status,o.new_runs,o.score.as_deref().unwrap_or("—")));
                             last.insert(key,raw);
                         }
                         Err(e) => {
                             if e.to_string().starts_with("HTTP 401") { return Err("Token expired or revoked".into()); }
-                            log(format!("{}: {e}",t.filename));
+                            log(format!("{}: upload failed ({e}); will retry on next poll if still eligible",t.filename));
                         }
                     }
                 }
             }
             Err(e) => {
                 if e.to_string().starts_with("HTTP 401") { return Err("Token expired or revoked".into()); }
-                log(format!("Manifest unavailable: {e}"));
+                log(format!("Manifest unavailable: {e}; will retry on next poll"));
             }
         }
         wait(stop);
@@ -430,7 +437,7 @@ mod tests {
         }
 
         #[derive(Default)]
-        struct Mock { manifest_calls: usize, snapshots: Vec<Vec<u64>> }
+        struct Mock { manifest_calls: usize, observe_calls: usize, snapshots: Vec<Vec<u64>> }
         impl WatchTransport for Mock {
             fn manifest(&mut self, body: &Value) -> Result<Manifest> {
                 assert_eq!(*body,json!({"action":"manifest","matchId":"qa-match"}));
@@ -448,6 +455,8 @@ mod tests {
                 assert_eq!(body["slot"], 1);
                 assert_eq!(body["revision"], 1);
                 assert_eq!(body["filename"], "normal.json");
+                self.observe_calls+=1;
+                if self.observe_calls==2 { return Err("HTTP 503 Service Unavailable".into()); }
                 let sent:Value=serde_json::from_str(body["raw"].as_str().unwrap())?;
                 let scores:Vec<u64>=serde_json::from_value(sent["Score"].clone())?;
                 self.snapshots.push(scores);
@@ -476,9 +485,11 @@ mod tests {
             |control|{
                 n+=1;
                 if n==1 { fs::write(normal.join("normal.json"),sample(&[950,900])).unwrap(); }
-                if n==3 { control.store(true,Ordering::Relaxed); }
+                if n==4 { control.store(true,Ordering::Relaxed); }
             }).unwrap();
-        assert_eq!(mock.manifest_calls,3);
+        assert_eq!(mock.manifest_calls,4);
+        assert_eq!(mock.observe_calls,3);
+        assert!(log.iter().any(|s|s.contains("HTTP 503")&&s.contains("will retry")));
         assert_eq!(mock.snapshots,vec![vec![950],vec![950,900]]);
         assert!(log.iter().any(|s|s.contains("BASELINE")&&s.contains("0 new runs")));
         assert!(log.iter().any(|s|s.contains("OBSERVED")&&s.contains("1 new runs")&&s.contains("900")));
