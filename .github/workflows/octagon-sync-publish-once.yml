@@ -1,0 +1,100 @@
+name: Publish reviewed Octagon Sync 0.1.0 once
+on:
+  push:
+    branches: [release/octagon-sync-0.1.0-once]
+    paths: ['.github/workflows/octagon-sync-publish-once.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: octagon-sync-publish-v0.1.0
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/release/octagon-sync-0.1.0-once' && github.repository == '143kmh/143-octagon-sync'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: 143kmh/143-octagon-sync
+      SOURCE: bcbe564d27f34aeb2afbba461229a79adb4dcb22
+      RUN: 48417973376
+      VERSION: v0.1.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bcbe564d27f34aeb2afbba461229a79adb4dcb22
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Gate on reviewed main and both successful jobs
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE" ]]
+          [[ "$(git branch -r --contains "$SOURCE" --list origin/main | xargs)" == origin/main ]]
+          [[ "$(python -c 'import tomllib; print("v"+tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')" == "$VERSION" ]]
+          [[ "$(gh run view "$RUN" --json conclusion,headSha --jq '.conclusion+":"+ .headSha')" == "success:$SOURCE" ]]
+          gh api "repos/$GH_REPO/actions/runs/$RUN/jobs" --jq '.jobs[] | [.name,.conclusion] | @tsv'
+          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN/jobs" --jq '.jobs[]|select(.name=="build (windows-latest)" and .conclusion=="success")|.steps[]|select(.name=="Build and test the Windows installer")|.conclusion')" = success
+      - name: Recheck artifact integrity and package exact binaries
+        run: |
+          set -euo pipefail
+          gh run download "$RUN" -n octagon-sync-windows-x64-setup-preview -D preview/setup
+          gh run download "$RUN" -n octagon-sync-windows-latest-gui-preview -D preview/windows
+          gh run download "$RUN" -n octagon-sync-ubuntu-latest-gui-preview -D preview/linux
+          (cd preview/setup; sha256sum -c octagon-sync-windows-x64-setup.exe.sha256)
+          (cd preview/windows; sha256sum -c SHA256SUMS; tr -d '\r' < BUILD.txt | grep -Fx "Source: $SOURCE")
+          (cd preview/linux; sha256sum -c SHA256SUMS; tr -d '\r' < BUILD.txt | grep -Fx "Source: $SOURCE")
+          mkdir assets
+          cp preview/setup/octagon-sync-windows-x64-setup.exe assets/
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, io, tarfile, zipfile
+          def prepare(name, suffix):
+              p = Path("preview") / name
+              exe = "octagon-sync" + suffix
+              content = {exe: (p / ("octagon-sync-gui" + suffix)).read_bytes()}
+              assert b"https://143aim.club/api/octagon/desktop" in content[exe]
+              assert b"http://127.0.0.1:14380/api/octagon/desktop" not in content[exe]
+              content.update({f: (p / f).read_bytes() for f in ("LICENSE", "Cargo.lock", "BUILD.txt")})
+              content["README.md"] = Path("README.md").read_bytes()
+              content["SHA256SUMS"] = "".join(f"{hashlib.sha256(v).hexdigest()}  {k}\n" for k,v in sorted(content.items())).encode("ascii")
+              return content
+          w = prepare("windows", ".exe")
+          with zipfile.ZipFile("assets/octagon-sync-windows-x64.zip", "w", zipfile.ZIP_DEFLATED) as z:
+              for k,v in sorted(w.items()): z.writestr(k,v)
+          with zipfile.ZipFile("assets/octagon-sync-windows-x64.zip") as z:
+              assert {k:z.read(k) for k in z.namelist()} == w
+          l = prepare("linux", "")
+          with tarfile.open("assets/octagon-sync-linux-x64.tar.gz", "w:gz") as t:
+              for k,v in sorted(l.items()):
+                  i = tarfile.TarInfo(k)
+                  i.mode = 0o755 if k == "octagon-sync" else 0o644
+                  i.size = len(v)
+                  t.addfile(i, io.BytesIO(v))
+          with tarfile.open("assets/octagon-sync-linux-x64.tar.gz") as t:
+              assert {k:t.extractfile(k).read() for k in t.getnames()} == l
+          PY
+          (cd assets; sha256sum *.exe *.zip *.tar.gz > SHA256SUMS; sha256sum -c SHA256SUMS)
+      - name: Verify GitHub draft round-trip, then publish once
+        run: |
+          set -euo pipefail
+          ! gh release view "$VERSION" >/dev/null 2>&1
+          gh api --method POST "repos/$GH_REPO/git/refs" -f "ref=refs/tags/$VERSION" -f "sha=$SOURCE" --jq .object.sha | grep -Fx "$SOURCE"
+          cat > notes.md <<'NOTES'
+          **Windows 10/11 x64:** use the per-user Setup EXE or the portable ZIP. Setup adds a Start Menu shortcut and an Apps uninstall entry, without administrator rights, autostart, an updater, or a service.
+          **Linux x64:** extract the tar.gz archive.
+
+          **Unsigned build:** Windows may report an unknown publisher. Compare the SHA-256 for your download against the attached SHA256SUMS before use. These checksums are not a digital signature. Do not disable or bypass Windows security controls; if policy blocks this build, use an approved distribution path or build from source.
+
+          This release sends only supported Normal histories for your match after explicit consent, to the production Octagon endpoint. See the README for setup, token removal and limitations. Verified on Windows CI: install, Start Menu shortcut, discovery with a Steam fixture, and uninstall. Linux CI verified build, discovery and archive. No claim of a Windows Aimbeast desktop playthrough.
+          NOTES
+          gh release create "$VERSION" --verify-tag --draft --title "143 Octagon Sync $VERSION" --notes-file notes.md assets/*
+          gh release download "$VERSION" -D roundtrip
+          cmp assets/SHA256SUMS roundtrip/SHA256SUMS
+          (cd roundtrip; sha256sum -c SHA256SUMS)
+          [[ "$(gh api "repos/$GH_REPO/git/ref/tags/$VERSION" --jq .object.sha)" == "$SOURCE" ]]
+          gh release edit "$VERSION" --draft=false --latest
+          gh release view "$VERSION" --json isDraft,isPrerelease,url,assets
