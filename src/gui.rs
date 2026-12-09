@@ -4,7 +4,7 @@ use cap_std::{ambient_authority,fs::Dir};
 use eframe::egui;
 use reqwest::{blocking::Client,redirect::Policy};
 use serde::Deserialize;
-use std::{collections::VecDeque,path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},thread,time::Duration};
+use std::{collections::VecDeque,path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},thread,time::{Duration,Instant}};
 use base64::Engine;
 #[cfg(windows)]
 #[path="tray.rs"]
@@ -39,7 +39,7 @@ enum Event {
 struct App {
     folder:Option<PathBuf>, candidates:Vec<PathBuf>, scanning:Option<mpsc::Receiver<Vec<PathBuf>>>,
     token_input:String, token:Option<String>, remember:bool, consent:bool,
-    manifest:Option<Manifest>, avatar:Option<egui::TextureHandle>,
+    manifest:Option<Manifest>, last_manifest:Option<Instant>, avatar:Option<egui::TextureHandle>,
     log:VecDeque<String>, receiver:Option<mpsc::Receiver<Event>>,
     stop:Arc<AtomicBool>, syncing:bool, stopping:bool,
     #[cfg(any(windows,target_os="linux"))]
@@ -49,7 +49,7 @@ impl Default for App {
     fn default()->Self{
         Self{folder:None,candidates:Vec::new(),scanning:None,
             token_input:String::new(),token:None,remember:false,consent:false,
-            manifest:None,avatar:None,log:VecDeque::new(),receiver:None,
+            manifest:None,last_manifest:None,avatar:None,log:VecDeque::new(),receiver:None,
             stop:Arc::new(AtomicBool::new(false)),syncing:false,stopping:false,
             #[cfg(any(windows,target_os="linux"))]
             tray:None}
@@ -152,7 +152,7 @@ impl App {
     }
     fn forget(&mut self){
         if self.receiver.is_some(){return;}
-        self.token=None;self.manifest=None;self.avatar=None;self.consent=false;self.token_input.clear();
+        self.token=None;self.manifest=None;self.last_manifest=None;self.avatar=None;self.consent=false;self.token_input.clear();
         match vault().and_then(|v|v.delete_credential()){
             Ok(())|Err(keyring::Error::NoEntry)=>self.line("Disconnected; local credential removed.".into()),
             Err(_)=>self.line("Disconnected; could not remove saved credential. Revoke it on website.".into()),
@@ -171,12 +171,12 @@ impl App {
         for e in events{match e{
             Event::Line(s)=>self.line(s),
             Event::Connected{token,manifest,avatar}=>{
-                self.token=Some(token);self.manifest=Some(manifest);
+                self.token=Some(token);self.manifest=Some(manifest);self.last_manifest=Some(Instant::now());
                 self.avatar=avatar.map(|a|ctx.load_texture("steam-avatar",a,egui::TextureOptions::LINEAR));
                 self.line("Account connected.".into());
             },
-            Event::Manifest(m)=>{if self.manifest.as_ref().and_then(|x|x.profile.avatar_key.as_ref())!=m.profile.avatar_key.as_ref(){self.avatar=None;}self.manifest=Some(m);},
-            Event::InvalidToken=>{self.token=None;self.manifest=None;self.avatar=None;self.consent=false;self.line("Token revoked or invalid. Generate a new token on the website.".into());},
+            Event::Manifest(m)=>{if self.manifest.as_ref().and_then(|x|x.profile.avatar_key.as_ref())!=m.profile.avatar_key.as_ref(){self.avatar=None;}self.manifest=Some(m);self.last_manifest=Some(Instant::now());},
+            Event::InvalidToken=>{self.token=None;self.manifest=None;self.last_manifest=None;self.avatar=None;self.consent=false;self.line("Token revoked or invalid. Generate a new token on the website.".into());},
             Event::Finished=>{}
         }}
         if done{
@@ -197,7 +197,7 @@ impl eframe::App for App{
         }
         if self.syncing&&self.stop.load(Ordering::Relaxed){self.stopping=true;}
         let active=self.receiver.is_some();
-        if active||self.scanning.is_some(){ctx.request_repaint_after(Duration::from_millis(250));}
+        if active||self.scanning.is_some(){ctx.request_repaint_after(Duration::from_millis(250));}else if self.last_manifest.is_some(){ctx.request_repaint_after(Duration::from_secs(1));}
         egui::CentralPanel::default().show(ctx,|ui|{
             ui.horizontal(|ui|{
                 ui.heading(egui::RichText::new("143 OCTAGON").color(egui::Color32::from_rgb(207,174,105)).strong().size(23.0));
@@ -205,6 +205,14 @@ impl eframe::App for App{
             });
             ui.label(if self.stopping{"STOPPING"}else if self.syncing{"SYNC ACTIVE"}else if active{"CONNECTING"}else if self.token.is_some(){"CONNECTED · sync stopped"}else{"OFFLINE"});
             ui.separator();
+            if let Some(last)=self.last_manifest{
+                let age=last.elapsed().as_secs();
+                if self.syncing && age>=60{
+                    ui.colored_label(egui::Color32::from_rgb(235,170,95),format!("Server data is stale ({}s). Scores and baseline status may be outdated; see session log.",age));
+                }else{
+                    ui.label(egui::RichText::new(format!("Last server refresh: {}s ago",age)).small().weak());
+                }
+            }
             if let Some(m)=&self.manifest{
                 ui.horizontal(|ui|{
                     if let Some(a)=&self.avatar{ui.add(egui::Image::new((a.id(),egui::vec2(48.0,48.0))));}
@@ -221,11 +229,16 @@ impl eframe::App for App{
                         for s in &f.scenarios{
                             ui.horizontal(|ui|{
                                 ui.label(format!("{} · {}",s.slot,s.name));
-                                ui.label(egui::RichText::new(s.score.as_deref().unwrap_or("—")).strong());
+                                ui.label(egui::RichText::new(format!("Accepted: {}",s.score.as_deref().unwrap_or("—"))).strong());
                             });
-                            ui.label(egui::RichText::new(format!("{} · {}",s.category,if s.baseline{"Baseline recorded"}else{"Waiting for baseline"})).small().weak());
+                            let local=m.targets.iter().any(|t|t.slot==s.slot && t.board=="Normal");
+                            let baseline=if !local{"Not eligible for local sync"}else if s.baseline{"Baseline recorded"}else{"Waiting for baseline"};
+                            ui.label(egui::RichText::new(format!("{} · {}",s.category,baseline)).small().weak());
                         }
                         if f.scenarios.is_empty(){ui.label("Waiting for draft.");}
+                        if m.targets.iter().any(|t|t.board=="Normal" && !f.scenarios.iter().any(|s|s.slot==t.slot && s.baseline)){
+                            ui.colored_label(egui::Color32::from_rgb(235,170,95),"Wait for baseline confirmation before playing attempts you want to count.");
+                        }
                     });
                 }else{ui.label("No active fight. When sync is running, the next fight is discovered automatically.");}
                 if ui.add_enabled(!active,egui::Button::new("Disconnect / forget token")).clicked(){self.forget();}
