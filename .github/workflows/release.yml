@@ -67,6 +67,17 @@ jobs:
       - run: cargo +1.100.1 build --locked --release --features gui
       - run: python scripts/test_discovery.py
       - run: python scripts/package_release.py
+      - name: Build and verify install and uninstall
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/windows-installer.ps1
+      - name: Stage verified Windows installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: octagon-sync-windows-x64-setup
+          path: dist/release/octagon-sync-windows-x64-setup.exe
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
@@ -86,7 +97,7 @@ jobs:
       - name: Assemble verified asset checksums
         working-directory: release-assets
         run: |
-          sha256sum octagon-sync-linux-x64.tar.gz octagon-sync-windows-x64.zip > SHA256SUMS
+          sha256sum octagon-sync-linux-x64.tar.gz octagon-sync-windows-x64.zip octagon-sync-windows-x64-setup.exe > SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Create unpublished release draft
         env:
@@ -96,6 +107,7 @@ jobs:
         run: |
           gh release create "$RELEASE_TAG" --verify-tag --draft --title "143 Octagon Sync $RELEASE_TAG" --generate-notes \
             release-assets/octagon-sync-linux-x64.tar.gz \
+            release-assets/octagon-sync-windows-x64-setup.exe \
             release-assets/octagon-sync-windows-x64.zip \
             release-assets/SHA256SUMS
           gh release view "$RELEASE_TAG" --json isDraft,url,assets
