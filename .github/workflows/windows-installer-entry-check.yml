@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 0cb53f1574f710af4880bc62e51ecb0205c61aca
+          ref: bcbe564d27f34aeb2afbba461229a79adb4dcb22
           fetch-depth: 0
           persist-credentials: false
       - name: Reuse strictly the same Rust source and checked Windows GUI
