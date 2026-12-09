@@ -72,7 +72,7 @@ impl App {
             let token=token.trim().to_owned();
             let result=(||->super::Result<()>{
                 if !valid_token(&token){return Err("Invalid token format".into());}
-                let client=Client::builder().https_only(true).redirect(Policy::none()).no_proxy().timeout(Duration::from_secs(15)).build()?;
+                let client=Client::builder().redirect(Policy::none()).no_proxy().timeout(Duration::from_secs(15)).build()?;
                 let manifest=request::<Manifest>(&client,&token,&serde_json::json!({"action":"manifest"}))?;
                 let picture=avatar(&client,&token,manifest.profile.avatar_key.as_deref());
                 if !restore&&remember{
@@ -231,7 +231,7 @@ impl eframe::App for App{
                 if ui.add_enabled(!active,egui::Button::new("Disconnect / forget token")).clicked(){self.forget();}
             }else{
                 ui.add_enabled_ui(!active,|ui|{
-                    ui.label("QA ONLY • octagon-qa.143aim.club");
+                    ui.label("QA ONLY • 127.0.0.1:14380");
                     ui.label("Use only a token from the QA match. Never paste a live token.");
                     ui.add(egui::TextEdit::singleline(&mut self.token_input).password(true).desired_width(f32::INFINITY));
                     ui.label("Tokens are not saved in this QA build.");

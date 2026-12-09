@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{env, error::Error, io::{self, Read, Write}, path::{Component, Path}, time::Duration};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const ENDPOINT: &str = "https://octagon-qa.143aim.club/api/octagon/desktop";
+const ENDPOINT: &str = "http://127.0.0.1:14380/api/octagon/desktop";
 const MAX_FILE: usize = 128 * 1024;
 const MAX_BATCH: usize = 512 * 1024;
 const MAX_FILES: usize = 10;
@@ -135,7 +135,7 @@ fn upload(match_id: &str, files: &[RunFile]) -> Result<Receipt> {
     let token = token.trim();
     if !valid_token(token) { return Err("Invalid upload token".into()); }
     let client = Client::builder()
-        .https_only(true).redirect(Policy::none()).no_proxy()
+        .redirect(Policy::none()).no_proxy()
         .timeout(Duration::from_secs(20)).build()?;
     let response = client.post(ENDPOINT).bearer_auth(token)
         .json(&Submission { match_id, files }).send()
@@ -254,7 +254,7 @@ fn wait_for_poll(stop: &std::sync::atomic::AtomicBool) {
 // directory capability; production outbound requests have a fixed host.
 fn watch_loop(dir: &Dir, match_id: Option<&str>, token: &str,
               stop: &std::sync::atomic::AtomicBool, log: impl FnMut(String), update:impl FnMut(&Manifest)) -> Result<()> {
-    let client = Client::builder().https_only(true).redirect(Policy::none()).no_proxy()
+    let client = Client::builder().redirect(Policy::none()).no_proxy()
         .timeout(Duration::from_secs(15)).build()?;
     watch_with_transport(dir, match_id, stop, &mut HttpWatch { client, token }, log, update, wait_for_poll)
 }
