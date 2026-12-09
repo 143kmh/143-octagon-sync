@@ -4,6 +4,29 @@ A Windows and Linux client for sending **Normal** Aimbeast history for your own
 143 Octagon match. You can use the website without installing this app if the
 Aimbeast API already confirms your result.
 
+## Install on Windows
+
+For Windows 10/11 x64, download `octagon-sync-windows-x64-setup.exe` and
+`SHA256SUMS` from the same [published GitHub release](https://github.com/143kmh/143-octagon-sync/releases).
+In the download folder, run:
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\octagon-sync-windows-x64-setup.exe
+```
+
+Compare the whole hash to the installer line in `SHA256SUMS` before
+opening Setup. These builds are not Authenticode-signed, so Windows may flag
+the publisher as unknown. Do not disable or bypass Windows security controls.
+If software policy blocks the installer, use an approved distribution path or
+build from source. The same release also offers a portable Windows ZIP.
+
+Setup installs for your current account, without administrator rights, into
+`%LOCALAPPDATA%\Programs\143 Octagon Sync`. Open **143 Octagon Sync** from
+Start. Setup adds no auto-start, background service or auto-updater.
+Uninstall via **Settings → Apps**. Before uninstalling, use **Disconnect /
+Forget** if you saved your token in Credential Manager, or revoke it in
+**My Fight**. Uninstall does not delete Steam or Aimbeast files.
+
 ## Play and sync
 
 1. In 143 Octagon, open **My Fight → Local results → 143 Octagon Sync** and
@@ -72,7 +95,7 @@ a downloadable executable.
 [GitHub Releases](https://github.com/143kmh/143-octagon-sync/releases) is the
 destination for versioned public downloads **after a reviewed release is
 published**. Actions artifacts are preview/test downloads, not stable releases.
-For a published release, use its Windows x64 ZIP or Linux x64 tar.gz; compare the
+For a published release, use its Windows Setup/ZIP or Linux x64 tar.gz; compare the
 archive against the release's `SHA256SUMS` (Linux: `sha256sum -c SHA256SUMS`;
 Windows: `Get-FileHash -Algorithm SHA256 .\\octagon-sync-windows-x64.zip`).
 Each archive also has checksums for its own contents. These hashes do not

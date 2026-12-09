@@ -48,3 +48,16 @@ jobs:
         run: |
           python scripts/test_discovery.py
           python scripts/package_release.py
+      - name: Build and test the Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/windows-installer.ps1
+      - name: Stage Windows installer preview with SHA-256
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: octagon-sync-windows-x64-setup-preview
+          path: |
+            dist/release/octagon-sync-windows-x64-setup.exe
+            dist/release/octagon-sync-windows-x64-setup.exe.sha256
+          if-no-files-found: error
