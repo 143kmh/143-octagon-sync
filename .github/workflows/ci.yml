@@ -1,4 +1,4 @@
-name: Build and test client
+name: Build and test QA client
 on:
   push:
     branches: ['**']
@@ -31,7 +31,7 @@ jobs:
         run: python scripts/stage.py cli
       - uses: actions/upload-artifact@v4
         with:
-          name: octagon-sync-${{ matrix.os }}-cli-preview
+          name: octagon-sync-${{ matrix.os }}-cli-qa-preview
           path: dist/cli/
           if-no-files-found: error
       - run: cargo +1.100.1 test --locked --features gui
@@ -40,7 +40,7 @@ jobs:
         run: python scripts/stage.py gui
       - uses: actions/upload-artifact@v4
         with:
-          name: octagon-sync-${{ matrix.os }}-gui-preview
+          name: octagon-sync-${{ matrix.os }}-gui-qa-preview
           path: dist/gui/
           if-no-files-found: error
       - name: Smoke-test the CLI entry point and release archive

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{env, error::Error, io::{self, Read, Write}, path::{Component, Path}, time::Duration};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const ENDPOINT: &str = "https://143aim.club/api/octagon/desktop";
+const ENDPOINT: &str = "https://octagon-qa.143aim.club/api/octagon/desktop";
 const MAX_FILE: usize = 128 * 1024;
 const MAX_BATCH: usize = 512 * 1024;
 const MAX_FILES: usize = 10;
@@ -323,7 +323,7 @@ fn watch_with_transport(dir: &Dir, match_id: Option<&str>, stop: &std::sync::ato
 }
 
 fn usage() {
-    eprintln!("143 Octagon Sync\n  octagon-sync locate [Steam/Aimbeast/Normal folder]\n  octagon-sync watch [Steam/Aimbeast/Normal folder] [match-id]\n\nAdvanced manual mode:\n  octagon-sync list <folder>\n  octagon-sync submit <folder> <match-id> <file.json> [file.json ...]");
+    eprintln!("143 Octagon Sync • QA only\n  Destination: {ENDPOINT}\n  octagon-sync locate [Steam/Aimbeast/Normal folder]\n  octagon-sync watch [Steam/Aimbeast/Normal folder] [match-id]\n\nAdvanced manual mode:\n  octagon-sync list <folder>\n  octagon-sync submit <folder> <match-id> <file.json> [file.json ...]");
 }
 
 fn run() -> Result<()> {

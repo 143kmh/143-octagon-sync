@@ -13,7 +13,7 @@ mod tray;
 #[path="tray_linux.rs"]
 mod tray;
 
-const SERVICE:&str="143 Octagon Sync";
+const SERVICE:&str="143 Octagon Sync QA";
 const ACCOUNT:&str="personal-sync-token";
 fn vault()->keyring::Result<keyring::Entry>{keyring::Entry::new(SERVICE,ACCOUNT)}
 #[derive(Deserialize)]
@@ -231,9 +231,10 @@ impl eframe::App for App{
                 if ui.add_enabled(!active,egui::Button::new("Disconnect / forget token")).clicked(){self.forget();}
             }else{
                 ui.add_enabled_ui(!active,|ui|{
-                    ui.label("Personal token from My Fight → Octagon Sync");
+                    ui.label("QA ONLY • octagon-qa.143aim.club");
+                    ui.label("Use only a token from the QA match. Never paste a live token.");
                     ui.add(egui::TextEdit::singleline(&mut self.token_input).password(true).desired_width(f32::INFINITY));
-                    ui.checkbox(&mut self.remember,"Remember in system credential vault");
+                    ui.label("Tokens are not saved in this QA build.");
                     if ui.button("CONNECT").clicked(){self.connect(false);}
                 });
             }
@@ -279,13 +280,13 @@ impl eframe::App for App{
 }
 pub fn launch()->eframe::Result<()>{
     let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([610.0,650.0]).with_min_inner_size([480.0,500.0]),..Default::default()};
-    eframe::run_native("143 Octagon Sync",options,Box::new(|cc|{
+    eframe::run_native("143 Octagon Sync — QA ONLY",options,Box::new(|cc|{
         let mut v=egui::Visuals::dark();v.panel_fill=egui::Color32::from_rgb(20,19,23);v.selection.bg_fill=egui::Color32::from_rgb(106,84,48);cc.egui_ctx.set_visuals(v);
         let mut app=App::default();
         #[cfg(any(windows,target_os="linux"))]
         match tray::Tray::new(&cc.egui_ctx,app.stop.clone()){
             Ok(t)=>app.tray=Some(t),Err(_)=>app.line("Notification area unavailable; normal window mode.".into()),
         }
-        app.find_folders(None);app.connect(true);Ok(Box::new(app))
+        app.find_folders(None);Ok(Box::new(app))
     }))
 }
