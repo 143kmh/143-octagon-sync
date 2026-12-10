@@ -1,5 +1,5 @@
 //! Optional UI. Network and history access share the CLI's scoped worker.
-use super::{discovery,valid_token,watch_loop,request,Manifest};
+use super::{discovery,valid_token,watch_loop,request,Manifest,updater};
 use cap_std::{ambient_authority,fs::Dir};
 use eframe::egui;
 use reqwest::{blocking::Client,redirect::Policy};
@@ -42,6 +42,7 @@ struct App {
     manifest:Option<Manifest>, avatar:Option<egui::TextureHandle>,
     log:VecDeque<String>, receiver:Option<mpsc::Receiver<Event>>,
     stop:Arc<AtomicBool>, syncing:bool, stopping:bool,
+    updates:updater::Updates,
     #[cfg(any(windows,target_os="linux"))]
     tray:Option<tray::Tray>,
 }
@@ -50,7 +51,7 @@ impl Default for App {
         Self{folder:None,candidates:Vec::new(),scanning:None,
             token_input:String::new(),token:None,remember:false,consent:false,
             manifest:None,avatar:None,log:VecDeque::new(),receiver:None,
-            stop:Arc::new(AtomicBool::new(false)),syncing:false,stopping:false,
+            stop:Arc::new(AtomicBool::new(false)),syncing:false,stopping:false,updates:updater::Updates::new(),
             #[cfg(any(windows,target_os="linux"))]
             tray:None}
     }
@@ -196,13 +197,15 @@ impl eframe::App for App{
             if tray.show.swap(false,Ordering::Relaxed){ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));ctx.send_viewport_cmd(egui::ViewportCommand::Focus);}
         }
         if self.syncing&&self.stop.load(Ordering::Relaxed){self.stopping=true;}
-        let active=self.receiver.is_some();
+        self.updates.poll(ctx);
+        let active=self.receiver.is_some()||self.updates.busy();
         if active||self.scanning.is_some(){ctx.request_repaint_after(Duration::from_millis(250));}
         egui::CentralPanel::default().show(ctx,|ui|{
             ui.horizontal(|ui|{
                 ui.heading(egui::RichText::new("143 OCTAGON").color(egui::Color32::from_rgb(207,174,105)).strong().size(23.0));
                 ui.label(egui::RichText::new(concat!("SYNC / ",env!("CARGO_PKG_VERSION"))).small().weak());
             });
+            if self.updates.ui(ui,!active){ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
             ui.label(if self.stopping{"STOPPING"}else if self.syncing{"SYNC ACTIVE"}else if active{"CONNECTING"}else if self.token.is_some(){"CONNECTED · sync stopped"}else{"OFFLINE"});
             ui.separator();
             if let Some(m)=&self.manifest{
@@ -223,7 +226,7 @@ impl eframe::App for App{
                                 ui.label(format!("{} · {}",s.slot,s.name));
                                 ui.label(egui::RichText::new(s.score.as_deref().unwrap_or("—")).strong());
                             });
-                            ui.label(egui::RichText::new(format!("{} · {}",s.category,if s.baseline{"Baseline recorded"}else{"Waiting for baseline"})).small().weak());
+                            ui.label(egui::RichText::new(format!("{} · {}",s.category.as_deref().unwrap_or("Uncategorized"),if s.baseline{"Baseline recorded"}else{"Waiting for baseline"})).small().weak());
                         }
                         if f.scenarios.is_empty(){ui.label("Waiting for draft.");}
                     });

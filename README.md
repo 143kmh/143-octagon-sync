@@ -22,7 +22,7 @@ build from source. The same release also offers a portable Windows ZIP.
 
 Setup installs for your current account, without administrator rights, into
 `%LOCALAPPDATA%\Programs\143 Octagon Sync`. Open **143 Octagon Sync** from
-Start. Setup adds no auto-start, background service or auto-updater.
+Start. Setup adds no auto-start or background service.
 Uninstall via **Settings → Apps**. Before uninstalling, use **Disconnect /
 Forget** if you saved your token in Credential Manager, or revoke it in
 **My Fight**. Uninstall does not delete Steam or Aimbeast files.
@@ -52,10 +52,24 @@ date-only JSON data do not prove the correct Ranked board or mode. Use
 website-supported Ranked evidence and review instead.
 
 The tray has Open, Stop and Quit on supported Windows/Linux desktops. Closing
-the window exits; no auto-start, auto-update or background service is installed.
+the window exits; no auto-start or background service is installed.
 Folder and upload consent are not retained. Disconnect/forget removes the saved
 local credential; revoke it on the site to invalidate it everywhere. Linux GUI
 folder picking needs a working desktop file-picker portal; the CLI does not.
+
+## Updates
+
+The GUI checks the latest published stable GitHub release on startup and every
+six hours while open. Select **Install update** when sync is stopped. Downloads
+are bounded and verified against the SHA-256 asset digest from GitHub's release
+API; missing digests fail closed. No Octagon token is sent to GitHub.
+Windows opens the verified per-user Setup (including for portable users);
+finish Setup normally. Linux replaces the current writable executable atomically
+and closes the app; open it again. If the executable is not writable, update
+manually from Releases. The OS credential vault is not modified. Folder consent
+and session-only tokens still need to be entered again on restart. The first
+update from v0.1.0 must be installed manually. Release assets are not
+independently signed; SHA-256 verification is not a code signature.
 
 ## Command line
 

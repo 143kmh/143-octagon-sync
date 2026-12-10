@@ -154,7 +154,7 @@ struct Profile { nickname:String, elo:Option<i32>, division:Option<String>, stat
 #[derive(Deserialize, Clone)]
 struct Opponent { nickname:String }
 #[derive(Deserialize, Clone)]
-struct Scenario { slot:u8, name:String, category:String, score:Option<String>, baseline:bool }
+struct Scenario { slot:u8, name:String, category:Option<String>, score:Option<String>, baseline:bool }
 #[derive(Deserialize, Clone)]
 struct Fight { id:String, week:u32, state:String, cutoff:String, opponents:Vec<Opponent>, scenarios:Vec<Scenario> }
 #[derive(Deserialize, Clone)]
@@ -267,10 +267,12 @@ fn watch_with_transport(dir: &Dir, match_id: Option<&str>, stop: &std::sync::ato
     let mut last: std::collections::HashMap<(u8,u32,String), String> = Default::default();
     let mut waiting = std::collections::HashSet::new();
     let mut current_match:Option<String>=None;
+    let mut manifest_error:Option<String>=None;
     while !stop.load(Ordering::Relaxed) {
         let body=match match_id {Some(id)=>serde_json::json!({"action":"manifest","matchId":id}),None=>serde_json::json!({"action":"manifest"})};
         match transport.manifest(&body) {
             Ok(manifest) => {
+                if manifest_error.take().is_some(){log("Manifest connection recovered.".into());}
                 if manifest.targets.len() > 3 { return Err("Unexpected manifest size".into()); }
                 update(&manifest);
                 let new_id=manifest.fight.as_ref().map(|m|m.id.clone());
@@ -314,7 +316,8 @@ fn watch_with_transport(dir: &Dir, match_id: Option<&str>, stop: &std::sync::ato
             }
             Err(e) => {
                 if e.to_string().starts_with("HTTP 401") { return Err("Token expired or revoked".into()); }
-                log(format!("Manifest unavailable: {e}"));
+                let message=format!("Manifest unavailable: {e}");
+                if manifest_error.as_deref()!=Some(message.as_str()){log(message.clone());manifest_error=Some(message);}
             }
         }
         wait(stop);
@@ -364,6 +367,8 @@ fn run() -> Result<()> {
 }
 
 #[cfg(feature="gui")]
+mod updater;
+#[cfg(feature="gui")]
 mod gui;
 
 fn main() {
@@ -378,6 +383,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manifest_accepts_null_category() {
+        let manifest:Manifest=serde_json::from_value(serde_json::json!({
+            "profile":{"nickname":"QA","elo":1300,"division":"orange","status":"ACTIVE","avatarKey":null},
+            "match":{"id":"qa","week":1,"state":"DRAFTING","cutoff":"2099-01-01","opponents":[],
+                "scenarios":[{"slot":1,"name":"PASU","category":null,"score":null,"baseline":false},
+                {"slot":2,"name":"TRACK","category":"tracking","score":"123","baseline":true}]},
+            "targets":[]
+        })).unwrap();
+        let scenarios=manifest.fight.unwrap().scenarios;
+        assert_eq!(scenarios[0].category,None);
+        assert_eq!(scenarios[1].category.as_deref(),Some("tracking"));
+    }
     #[test]
     fn filename_scope() {
         for bad in ["../x.json", "a/b.json", "a\\b.json", "C:x.json", "x.txt", "x\n.json", "/x.json", "x.json:stream"] {
