@@ -43,7 +43,7 @@ fn library_config(apps: &Path) -> Vec<PathBuf> {
 }
 
 /// Accept Steam, a Steam library root, steamapps, Aimbeast, or the Normal
-/// directory itself. No recursive search; never read a Ranked directory.
+/// directory itself. Discovery is not recursive and never reads run history.
 pub(crate) fn find_from(input: &Path) -> Vec<PathBuf> {
     let Ok(root) = fs::canonicalize(input) else { return vec![]; };
     if let Some(direct) = canonical_normal(&root) { return vec![direct]; }

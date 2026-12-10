@@ -1,6 +1,6 @@
 # 143 Octagon Sync
 
-A Windows and Linux client for sending **Normal** Aimbeast history for your own
+A Windows and Linux client for sending **Normal** and **Ranked** Aimbeast history for your own
 143 Octagon match. You can use the website without installing this app if the
 Aimbeast API already confirms your result.
 
@@ -45,11 +45,12 @@ Forget** if you saved your token in Credential Manager, or revoke it in
    Automatic scoring depends on league policy. A new draft revision needs its
    own baseline. An old or tied PB is not proof of a new attempt.
 
-You do not select individual Normal files. The server supplies the expected
-Normal filenames for your match and the client sends only changed, validated
-histories for those names. It never submits Ranked local history: the old
-date-only JSON data do not prove the correct Ranked board or mode. Use
-website-supported Ranked evidence and review instead.
+You do not select individual files. The server supplies the expected filename
+and source for your current match; the client sends only changed, validated
+histories for those names. It reads Ranked only from the optional sibling
+`Trainer/Statistics/Ranked` of your selected Normal folder. A missing Ranked
+folder does not interrupt Normal sync. The site decides whether it can verify
+a run; a local log alone does not prove the Ranked board or variant.
 
 The tray has Open, Stop and Quit on supported Windows/Linux desktops. Closing
 the window exits; no auto-start or background service is installed.
@@ -120,8 +121,8 @@ constitute a code signature or an independent security audit.
 - Discovery uses the known Steam locations, direct candidate paths and at most
   512 KiB of the selected Steam directory's `libraryfolders.vdf`, with up to
   64 listed library roots per config. It does not scan trees, Steam accounts,
-  game processes, arbitrary JSON, or Ranked directories.
-- Uploads use the consented Normal directory capability, direct manifest names,
+  game processes, or arbitrary JSON.
+- Uploads use the consented Normal and optional Ranked subdirectories, direct manifest names,
   bounded JSON, automatic history field validation, no redirects or proxy
   discovery, and fixed HTTPS endpoint `https://143aim.club/api/octagon/desktop`.
   Game file metadata are editable, not proof of identity. Do not use a folder

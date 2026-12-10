@@ -178,8 +178,46 @@ fn request<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-fn watch(dir: &Dir, match_id: Option<&str>) -> Result<()> {
-    println!("Watch mode: only server-listed direct JSON filenames in the chosen Normal folder.");
+// Allow only the selected installation and one literal sibling, not arbitrary
+// history directories or targets supplied as paths by the server.
+struct HistoryDirs {
+    normal: Dir,
+    statistics: Dir,
+    statistics_path: std::path::PathBuf,
+}
+
+impl HistoryDirs {
+    fn open(normal_path: &Path) -> Result<Self> {
+        if discovery::canonical_normal(normal_path).as_deref() != Some(normal_path) {
+            return Err("The selected Normal folder moved or changed".into());
+        }
+        let statistics_path = normal_path.parent().ok_or("Missing Statistics directory")?.to_owned();
+        let statistics = Dir::open_ambient_dir(&statistics_path, ambient_authority())?;
+        if !statistics.symlink_metadata("Normal")?.file_type().is_dir() {
+            return Err("The selected Normal folder is no longer a directory".into());
+        }
+        let normal = statistics.open_dir("Normal")?;
+        Ok(Self { normal, statistics, statistics_path })
+    }
+
+    fn ranked(&self) -> Option<Dir> {
+        let expected = self.statistics_path.join("Ranked");
+        if !self.statistics.symlink_metadata("Ranked").ok()?.file_type().is_dir()
+            || std::fs::canonicalize(&expected).ok()? != expected {
+            return None;
+        }
+        self.statistics.open_dir("Ranked").ok()
+    }
+}
+
+fn manifest_request(match_id: Option<&str>) -> serde_json::Value {
+    let mut body = serde_json::json!({"action":"manifest","historyBoards":["Normal","Ranked"]});
+    if let Some(id) = match_id { body["matchId"] = serde_json::json!(id); }
+    body
+}
+
+fn watch(dirs: &HistoryDirs, match_id: Option<&str>) -> Result<()> {
+    println!("Watch mode: only current-match JSON files listed by the server in Normal and its optional Ranked sibling.");
     println!("Entire matching history is sent to {} when changed. First snapshot is a baseline.", ENDPOINT);
     println!("No unrelated files, no recursive scan. Stop with Ctrl+C. Editable JSON is not proof of identity.");
     print!("Type WATCH to start: ");
@@ -191,7 +229,7 @@ fn watch(dir: &Dir, match_id: Option<&str>) -> Result<()> {
     let token = token.trim();
     if !valid_token(token) { return Err("Invalid upload token".into()); }
     let stop = std::sync::atomic::AtomicBool::new(false);
-    watch_loop(dir, match_id, token, &stop, |line| println!("{line}"), |_| {})
+    watch_loop(dirs, match_id, token, &stop, |line| println!("{line}"), |_| {})
 }
 
 fn normal_candidates(folder: Option<&str>) -> Vec<std::path::PathBuf> {
@@ -220,9 +258,9 @@ fn start_watch(folder: Option<&str>, match_id: Option<&str>) -> Result<()> {
             "Multiple Aimbeast installations found. Run locate and pass the exact Normal folder to watch."
         }.into());
     };
-    let dir = Dir::open_ambient_dir(selected, ambient_authority())?;
+    let dirs = HistoryDirs::open(selected)?;
     println!("Normal history folder: {}", selected.display());
-    watch(&dir, match_id)
+    watch(&dirs, match_id)
 }
 
 // This transport seam exists for deterministic unit tests, never as a user
@@ -252,39 +290,46 @@ fn wait_for_poll(stop: &std::sync::atomic::AtomicBool) {
 
 // Shared CLI/GUI worker. All filesystem reads are constrained to the explicit
 // directory capability; production outbound requests have a fixed host.
-fn watch_loop(dir: &Dir, match_id: Option<&str>, token: &str,
+fn watch_loop(dirs: &HistoryDirs, match_id: Option<&str>, token: &str,
               stop: &std::sync::atomic::AtomicBool, log: impl FnMut(String), update:impl FnMut(&Manifest)) -> Result<()> {
     let client = Client::builder().https_only(true).redirect(Policy::none()).no_proxy()
         .timeout(Duration::from_secs(15)).build()?;
-    watch_with_transport(dir, match_id, stop, &mut HttpWatch { client, token }, log, update, wait_for_poll)
+    watch_with_transport(dirs, match_id, stop, &mut HttpWatch { client, token }, log, update, wait_for_poll)
 }
 
-fn watch_with_transport(dir: &Dir, match_id: Option<&str>, stop: &std::sync::atomic::AtomicBool,
+fn watch_with_transport(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::sync::atomic::AtomicBool,
                         transport: &mut impl WatchTransport, mut log: impl FnMut(String),
                         mut update: impl FnMut(&Manifest),
                         mut wait: impl FnMut(&std::sync::atomic::AtomicBool)) -> Result<()> {
     use std::sync::atomic::Ordering;
-    let mut last: std::collections::HashMap<(u8,u32,String), String> = Default::default();
+    let mut last: std::collections::HashMap<(u8,u32,String,String), String> = Default::default();
     let mut waiting = std::collections::HashSet::new();
     let mut current_match:Option<String>=None;
     let mut manifest_error:Option<String>=None;
     while !stop.load(Ordering::Relaxed) {
-        let body=match match_id {Some(id)=>serde_json::json!({"action":"manifest","matchId":id}),None=>serde_json::json!({"action":"manifest"})};
+        let body=manifest_request(match_id);
         match transport.manifest(&body) {
             Ok(manifest) => {
                 if manifest_error.take().is_some(){log("Manifest connection recovered.".into());}
-                if manifest.targets.len() > 3 { return Err("Unexpected manifest size".into()); }
+                if manifest.targets.len() > 6 { return Err("Unexpected manifest size".into()); }
                 update(&manifest);
                 let new_id=manifest.fight.as_ref().map(|m|m.id.clone());
                 if current_match!=new_id {last.clear();waiting.clear();current_match=new_id.clone();log(match &new_id {Some(_)=>"Current fight updated".into(),None=>"No active fight; idle".into()});}
                 let Some(active_id)=new_id else {wait(stop);continue;};
                 if !valid_match(&active_id) {return Err("Invalid match from server".into());}
-                last.retain(|(slot,rev,name),_| manifest.targets.iter().any(|t|t.slot==*slot&&t.revision==*rev&&t.filename==*name));
-                waiting.retain(|(slot,rev,name)| manifest.targets.iter().any(|t|t.slot==*slot&&t.revision==*rev&&t.filename==*name));
+                last.retain(|(slot,rev,name,board),_| manifest.targets.iter().any(|t|t.slot==*slot&&t.revision==*rev&&t.filename==*name&&t.board==*board));
+                waiting.retain(|(slot,rev,name,board)| manifest.targets.iter().any(|t|t.slot==*slot&&t.revision==*rev&&t.filename==*name&&t.board==*board));
+                let ranked = manifest.targets.iter().any(|t| t.board == "Ranked")
+                    .then(|| dirs.ranked()).flatten();
                 for t in manifest.targets {
                     if stop.load(Ordering::Relaxed) { break; }
-                    if t.board != "Normal" || !valid_name(&t.filename) || !(1..=3).contains(&t.slot) || t.revision == 0 { continue; }
-                    let key = (t.slot,t.revision,t.filename.clone());
+                    if !valid_name(&t.filename) || !(1..=3).contains(&t.slot) || t.revision == 0 { continue; }
+                    let dir = match t.board.as_str() {
+                        "Normal" => &dirs.normal,
+                        "Ranked" => { let Some(dir) = &ranked else { continue; }; dir },
+                        _ => continue,
+                    };
+                    let key = (t.slot,t.revision,t.filename.clone(),t.board.clone());
                     let file = match read_run(dir, &t.filename) {
                         Ok(f) => f,
                         Err(_) => { if waiting.insert(key) { log(format!("Waiting for readable history: {}", t.filename)); } continue; }
@@ -297,10 +342,10 @@ fn watch_with_transport(dir: &Dir, match_id: Option<&str>, stop: &std::sync::ato
                     if last.get(&key) == Some(&raw) { continue; }
                     if stop.load(Ordering::Relaxed) { break; }
                     if raw.len()>MAX_FILE {continue;}
-                    log(format!("Uploading {} ({} bytes)", t.filename, raw.len()));
+                    log(format!("Uploading {}/{} ({} bytes)", t.board, t.filename, raw.len()));
                     let result = transport.observe(&serde_json::json!({
                         "action":"observe","matchId":active_id,"slot":t.slot,"revision":t.revision,
-                        "filename":file.filename,"raw":raw
+                        "filename":file.filename,"raw":raw,"board":t.board
                     }));
                     match result {
                         Ok(o) => {
@@ -435,7 +480,7 @@ mod tests {
         assert!(decode_history(vec![0xff,0xfe,0x7b]).is_err());
     }
     #[test]
-    fn in_memory_watch_transport_sends_baseline_and_new_normal_once() {
+    fn in_memory_watch_transport_keeps_normal_and_ranked_separate() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::{fs, path::PathBuf};
         use serde_json::{json, Value};
@@ -448,16 +493,16 @@ mod tests {
         }
 
         #[derive(Default)]
-        struct Mock { manifest_calls: usize, snapshots: Vec<Vec<u64>> }
+        struct Mock { manifest_calls: usize, snapshots: Vec<(String,Vec<u64>)> }
         impl WatchTransport for Mock {
             fn manifest(&mut self, body: &Value) -> Result<Manifest> {
-                assert_eq!(*body,json!({"action":"manifest","matchId":"qa-match"}));
+                assert_eq!(*body,json!({"action":"manifest","matchId":"qa-match","historyBoards":["Normal","Ranked"]}));
                 self.manifest_calls+=1;
                 Ok(serde_json::from_value(json!({
                     "profile":{"nickname":"QA","elo":null,"division":null,"status":"ACTIVE","avatarKey":null},
                     "match":{"id":"qa-match","week":1,"state":"LIVE","cutoff":"2099-01-01","opponents":[],"scenarios":[]},
                     "targets":[{"slot":1,"revision":1,"filename":"normal.json","board":"Normal"},
-                               {"slot":2,"revision":1,"filename":"ranked.json","board":"Ranked"}]
+                               {"slot":1,"revision":1,"filename":"normal.json","board":"Ranked"}]
                 }))?)
             }
             fn observe(&mut self, body: &Value) -> Result<Observation> {
@@ -468,7 +513,7 @@ mod tests {
                 assert_eq!(body["filename"], "normal.json");
                 let sent:Value=serde_json::from_str(body["raw"].as_str().unwrap())?;
                 let scores:Vec<u64>=serde_json::from_value(sent["Score"].clone())?;
-                self.snapshots.push(scores);
+                self.snapshots.push((body["board"].as_str().unwrap().to_owned(), scores));
                 let baseline=self.snapshots.len()==1;
                 Ok(Observation{state:(if baseline {"BASELINE"} else {"OBSERVED"}).into(),
                     new_runs:if baseline {0}else{1},score:(!baseline).then_some("900".into())})
@@ -485,19 +530,34 @@ mod tests {
         fs::write(normal.join("normal.json"),sample(&[950])).unwrap();
         fs::write(normal.join("ranked.json"),sample(&[9999])).unwrap();
         fs::write(normal.join("unlisted.json"),sample(&[7777])).unwrap();
-        let dir=Dir::open_ambient_dir(&normal,ambient_authority()).unwrap();
+        let ranked=normal.parent().unwrap().join("Ranked");
+        let dirs=HistoryDirs::open(&fs::canonicalize(&normal).unwrap()).unwrap();
+        assert!(dirs.ranked().is_none());
+        #[cfg(unix)]
+        {
+            let unrelated=root.join("unrelated");
+            fs::create_dir(&unrelated).unwrap();
+            std::os::unix::fs::symlink(&unrelated, &ranked).unwrap();
+            assert!(dirs.ranked().is_none());
+            fs::remove_file(&ranked).unwrap();
+        }
         let mut mock=Mock::default();
         let mut log=Vec::new();
         let mut n=0;
         let stop=AtomicBool::new(false);
-        watch_with_transport(&dir,Some("qa-match"),&stop,&mut mock,|s| log.push(s),|_|{},
+        watch_with_transport(&dirs,Some("qa-match"),&stop,&mut mock,|s| log.push(s),|_|{},
             |control|{
                 n+=1;
-                if n==1 { fs::write(normal.join("normal.json"),sample(&[950,900])).unwrap(); }
+                if n==1 {
+                    fs::write(normal.join("normal.json"),sample(&[950,900])).unwrap();
+                    fs::create_dir(&ranked).unwrap();
+                    fs::write(ranked.join("normal.json"),sample(&[950,900])).unwrap();
+                    fs::write(ranked.join("unlisted.json"),sample(&[8888])).unwrap();
+                }
                 if n==3 { control.store(true,Ordering::Relaxed); }
             }).unwrap();
         assert_eq!(mock.manifest_calls,3);
-        assert_eq!(mock.snapshots,vec![vec![950],vec![950,900]]);
+        assert_eq!(mock.snapshots,vec![(String::from("Normal"),vec![950]),(String::from("Normal"),vec![950,900]),(String::from("Ranked"),vec![950,900])]);
         assert!(log.iter().any(|s|s.contains("BASELINE")&&s.contains("0 new runs")));
         assert!(log.iter().any(|s|s.contains("OBSERVED")&&s.contains("1 new runs")&&s.contains("900")));
     }

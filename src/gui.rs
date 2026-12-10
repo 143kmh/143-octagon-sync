@@ -1,6 +1,5 @@
 //! Optional UI. Network and history access share the CLI's scoped worker.
-use super::{discovery,valid_token,watch_loop,request,Manifest,updater};
-use cap_std::{ambient_authority,fs::Dir};
+use super::{discovery,valid_token,watch_loop,request,Manifest,updater,HistoryDirs,manifest_request};
 use eframe::egui;
 use reqwest::{blocking::Client,redirect::Policy};
 use serde::Deserialize;
@@ -74,7 +73,7 @@ impl App {
             let result=(||->super::Result<()>{
                 if !valid_token(&token){return Err("Invalid token format".into());}
                 let client=Client::builder().https_only(true).redirect(Policy::none()).no_proxy().timeout(Duration::from_secs(15)).build()?;
-                let manifest=request::<Manifest>(&client,&token,&serde_json::json!({"action":"manifest"}))?;
+                let manifest=request::<Manifest>(&client,&token,&manifest_request(None))?;
                 let picture=avatar(&client,&token,manifest.profile.avatar_key.as_deref());
                 if !restore&&remember{
                     if vault().and_then(|v|v.set_password(&token)).is_err(){
@@ -135,7 +134,7 @@ impl App {
             self.line("The Normal folder moved or changed. Choose it again.".into());
             return;
         }
-        let dir=match Dir::open_ambient_dir(&folder,ambient_authority()){
+        let dirs=match HistoryDirs::open(&folder){
             Ok(d)=>d,Err(_)=>{self.line("Cannot open selected directory.".into());return;}
         };
         let (tx,rx)=mpsc::channel();let tx2=tx.clone();
@@ -143,7 +142,7 @@ impl App {
         self.receiver=Some(rx);self.syncing=true;self.stopping=false;
         self.line("Sync started. Only current scenario histories are read.".into());
         thread::spawn(move||{
-            let result=watch_loop(&dir,None,&token,&stop,|line|{let _=tx.send(Event::Line(line));},|m|{let _=tx2.send(Event::Manifest(m.clone()));});
+            let result=watch_loop(&dirs,None,&token,&stop,|line|{let _=tx.send(Event::Line(line));},|m|{let _=tx2.send(Event::Manifest(m.clone()));});
             if let Err(e)=result{
                 let _=tx.send(Event::Line(format!("Stopped: {e}")));
                 if e.to_string().contains("Token expired or revoked"){let _=tx.send(Event::InvalidToken);}
@@ -241,7 +240,7 @@ impl eframe::App for App{
                 });
             }
             ui.separator();
-            ui.label("Aimbeast Normal history");
+            ui.label("Aimbeast history location");
             if self.scanning.is_some(){ui.label("Looking for Aimbeast in Steam libraries…");}
             ui.add_enabled_ui(!active&&self.scanning.is_none(),|ui|{
                 ui.horizontal(|ui|{
@@ -265,8 +264,8 @@ impl eframe::App for App{
                         });
                 }
                 if let Some(folder)=&self.folder{ui.label(folder.display().to_string());}
-                ui.label("Only current match Normal histories are sent to 143aim.club. Ranked history is not read.");
-                ui.add_enabled(self.folder.is_some(),egui::Checkbox::new(&mut self.consent,"Allow synchronization from this Normal folder"));
+                ui.label("Only server-listed files for your current match are sent to 143aim.club, from Normal and the optional Ranked folder beside it.");
+                ui.add_enabled(self.folder.is_some(),egui::Checkbox::new(&mut self.consent,"Allow synchronization from Normal and its Ranked sibling"));
             });
             ui.horizontal(|ui|{
                 if ui.add_enabled(!active&&self.token.is_some()&&self.folder.is_some()&&self.consent,egui::Button::new("START SYNC")).clicked(){self.start();}
