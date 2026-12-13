@@ -1,5 +1,16 @@
-//! User-authorized run synchronization. No telemetry, startup persistence or game hooks.
+//! User-authorized run synchronization. GUI features are opt-in.
+#![cfg_attr(all(windows, feature="gui"), windows_subsystem="windows")]
 mod discovery;
+#[cfg(all(windows,feature="gui"))]
+mod startup;
+#[cfg(feature="gui")]
+mod offline;
+use std::sync::atomic::{AtomicBool,Ordering};
+const RELAY:&str="https://sync.143aim.club/api/octagon/desktop";
+static USE_RELAY:AtomicBool=AtomicBool::new(false);
+static PRIMARY_FIRST:AtomicBool=AtomicBool::new(false);
+fn can_retry(code:u16)->bool{matches!(code,403|408|500..=599)}
+
 use cap_std::{ambient_authority, fs::Dir};
 use reqwest::{blocking::Client, redirect::Policy};
 use serde::{Deserialize, Serialize};
@@ -154,9 +165,12 @@ struct Profile { nickname:String, elo:Option<i32>, division:Option<String>, stat
 #[derive(Deserialize, Clone)]
 struct Opponent { nickname:String }
 #[derive(Deserialize, Clone)]
-struct Scenario { slot:u8, name:String, category:Option<String>, score:Option<String>, baseline:bool }
+struct Scenario {
+    #[cfg(feature="gui")] #[serde(rename="scenarioId")] scenario_id:Option<String>,
+    #[cfg(feature="gui")] revision:Option<u32>, slot:u8, name:String, category:Option<String>, score:Option<String>, baseline:bool }
 #[derive(Deserialize, Clone)]
-struct Fight { id:String, week:u32, state:String, cutoff:String, opponents:Vec<Opponent>, scenarios:Vec<Scenario> }
+struct Fight {
+    #[cfg(feature="gui")] #[serde(rename="modPolicy")] mod_policy:Option<String>, id:String, week:u32, state:String, cutoff:String, opponents:Vec<Opponent>, scenarios:Vec<Scenario> }
 #[derive(Deserialize, Clone)]
 struct Manifest { profile:Profile, #[serde(rename="match")] fight:Option<Fight>, targets:Vec<Target> }
 #[derive(Deserialize, Clone)]
@@ -168,14 +182,33 @@ struct Observation { state: String, new_runs: u32, score: Option<String> }
 fn request<T: serde::de::DeserializeOwned>(
     client: &Client, token: &str, body: &serde_json::Value
 ) -> Result<T> {
-    let r = client.post(ENDPOINT).bearer_auth(token).json(body).send()
-        .map_err(|_| "Connection failed")?;
-    let status = r.status();
-    if !status.is_success() { return Err(format!("HTTP {status}").into()); }
-    let mut bytes = Vec::new();
-    r.take(131073).read_to_end(&mut bytes)?;
-    if bytes.len() > 131072 { return Err("Unexpected response size".into()); }
-    Ok(serde_json::from_slice(&bytes)?)
+    let relay = USE_RELAY.load(Ordering::Relaxed);
+    let mut urls = [ENDPOINT, RELAY];
+    if relay && !PRIMARY_FIRST.load(Ordering::Relaxed) { urls.swap(0,1); }
+    for (i,url) in urls.into_iter().enumerate() {
+        let retry=relay && i==0;
+        let response=client.post(url).bearer_auth(token).json(body).send();
+        let r=match response {
+            Ok(r)=>r, Err(_) if retry=>continue, Err(_)=>return Err("Connection failed".into())
+        };
+        let status=r.status();
+        if retry && can_retry(status.as_u16()){continue}
+        if !status.is_success(){return Err(format!("HTTP {status}").into());}
+        let mut bytes=Vec::new();
+        if r.take(131073).read_to_end(&mut bytes).is_err() || bytes.len()>131072{
+            if retry {continue}
+            return Err("Incomplete or oversized server reply".into())
+        }
+        match serde_json::from_slice(&bytes){
+            Ok(value)=>{
+                if relay {PRIMARY_FIRST.store(url==ENDPOINT,Ordering::Relaxed);}
+                return Ok(value)
+            }
+            Err(_) if retry=>continue,
+            Err(_)=>return Err("Invalid server reply".into())
+        }
+    }
+    Err("Connection failed".into())
 }
 
 // Allow only the selected installation and one literal sibling, not arbitrary
@@ -289,7 +322,7 @@ fn wait_for_poll(stop: &std::sync::atomic::AtomicBool) {
 }
 
 // Shared CLI/GUI worker. All filesystem reads are constrained to the explicit
-// directory capability; production outbound requests have a fixed host.
+// directory capability; the GUI can opt into a second fixed 143 endpoint.
 fn watch_loop(dirs: &HistoryDirs, match_id: Option<&str>, token: &str,
               stop: &std::sync::atomic::AtomicBool, log: impl FnMut(String), update:impl FnMut(&Manifest)) -> Result<()> {
     let client = Client::builder().https_only(true).redirect(Policy::none()).no_proxy()
@@ -568,4 +601,9 @@ mod tests {
         assert!(valid_token(&"ab".repeat(32)));
         assert!(!valid_token(&"AB".repeat(32)));
     }
+}
+
+#[test] fn retry_only_network_errors(){
+ for code in [403,408,502,503] {assert!(can_retry(code));}
+ for code in [401,409,422,429,302] {assert!(!can_retry(code));}
 }

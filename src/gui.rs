@@ -36,6 +36,8 @@ enum Event {
     Manifest(Manifest), Finished, InvalidToken,
 }
 struct App {
+    #[cfg(windows)] startup:bool,
+    relay:bool, offline:bool, mod_root:Option<PathBuf>, remove_confirm:bool,
     folder:Option<PathBuf>, candidates:Vec<PathBuf>, scanning:Option<mpsc::Receiver<Vec<PathBuf>>>,
     token_input:String, token:Option<String>, remember:bool, consent:bool,
     manifest:Option<Manifest>, avatar:Option<egui::TextureHandle>,
@@ -47,7 +49,8 @@ struct App {
 }
 impl Default for App {
     fn default()->Self{
-        Self{folder:None,candidates:Vec::new(),scanning:None,
+        Self{#[cfg(windows)] startup:super::startup::enabled(),
+            relay:false,offline:false,mod_root:None,remove_confirm:false,folder:None,candidates:Vec::new(),scanning:None,
             token_input:String::new(),token:None,remember:false,consent:false,
             manifest:None,avatar:None,log:VecDeque::new(),receiver:None,
             stop:Arc::new(AtomicBool::new(false)),syncing:false,stopping:false,updates:updater::Updates::new(),
@@ -59,13 +62,13 @@ impl App {
     fn line(&mut self,text:String){if self.log.len()>=200{self.log.pop_front();}self.log.push_back(text);}
     fn connect(&mut self,restore:bool){
         if self.receiver.is_some(){return;}
-        let input=std::mem::take(&mut self.token_input);
+        let input=if restore{String::new()}else{std::mem::take(&mut self.token_input)};
         let remember=self.remember;
         let (tx,rx)=mpsc::channel();self.receiver=Some(rx);self.syncing=false;
         thread::spawn(move||{
             let token=if restore{
                 match vault().and_then(|v|v.get_password()){
-                    Ok(s)=>s,Err(keyring::Error::NoEntry)=>{let _=tx.send(Event::Finished);return;},
+                    Ok(s)=>s,Err(keyring::Error::NoEntry)=>{let _=tx.send(Event::Line("No saved token. Paste a token to connect.".into()));let _=tx.send(Event::Finished);return;},
                     Err(_)=>{let _=tx.send(Event::Line("Credential vault unavailable; paste token manually.".into()));let _=tx.send(Event::Finished);return;}
                 }
             }else{input};
@@ -127,6 +130,23 @@ impl App {
     fn start(&mut self){
         if self.receiver.is_some()||!self.consent{return;}
         let Some(token)=self.token.clone() else{return;};
+        if self.offline{
+            let Some(root)=self.mod_root.clone() else{return;};
+            let (tx,rx)=mpsc::channel();
+            self.stop.store(false,Ordering::Relaxed);
+            let stop=self.stop.clone();
+            self.receiver=Some(rx);self.syncing=true;self.stopping=false;
+            self.line("Offline sync started. Keep this client running while playing.".into());
+            thread::spawn(move||{
+                let result=super::offline::watch(&root,&token,&stop,|s|{let _=tx.send(Event::Line(s));},|m|{let _=tx.send(Event::Manifest(m.clone()));});
+                if let Err(e)=result{
+                    let _=tx.send(Event::Line(format!("Stopped: {e}")));
+                    if e.to_string().contains("Token expired or revoked"){let _=tx.send(Event::InvalidToken);}
+                }
+                let _=tx.send(Event::Finished);
+            });
+            return;
+        }
         let Some(folder)=self.folder.clone() else{return;};
         if discovery::canonical_normal(&folder).as_ref()!=Some(&folder){
             self.folder=None;
@@ -171,7 +191,7 @@ impl App {
         for e in events{match e{
             Event::Line(s)=>self.line(s),
             Event::Connected{token,manifest,avatar}=>{
-                self.token=Some(token);self.manifest=Some(manifest);
+                self.token_input.clear();self.token=Some(token);self.manifest=Some(manifest);
                 self.avatar=avatar.map(|a|ctx.load_texture("steam-avatar",a,egui::TextureOptions::LINEAR));
                 self.line("Account connected.".into());
             },
@@ -200,6 +220,7 @@ impl eframe::App for App{
         let active=self.receiver.is_some()||self.updates.busy();
         if active||self.scanning.is_some(){ctx.request_repaint_after(Duration::from_millis(250));}
         egui::CentralPanel::default().show(ctx,|ui|{
+            egui::ScrollArea::vertical().id_salt("sync-window").show(ui,|ui|{
             ui.horizontal(|ui|{
                 ui.heading(egui::RichText::new("143 OCTAGON").color(egui::Color32::from_rgb(207,174,105)).strong().size(23.0));
                 ui.label(egui::RichText::new(concat!("SYNC / ",env!("CARGO_PKG_VERSION"))).small().weak());
@@ -225,7 +246,7 @@ impl eframe::App for App{
                                 ui.label(format!("{} · {}",s.slot,s.name));
                                 ui.label(egui::RichText::new(s.score.as_deref().unwrap_or("—")).strong());
                             });
-                            ui.label(egui::RichText::new(format!("{} · {}",s.category.as_deref().unwrap_or("Uncategorized"),if s.baseline{"Baseline recorded"}else{"Waiting for baseline"})).small().weak());
+                            ui.label(egui::RichText::new(format!("{} · {}",s.category.as_deref().unwrap_or("Uncategorized"),if self.offline{f.mod_policy.as_deref().unwrap_or("Offline mode")}else if s.baseline{"Baseline recorded"}else{"Waiting for baseline"})).small().weak());
                         }
                         if f.scenarios.is_empty(){ui.label("Waiting for draft.");}
                     });
@@ -236,10 +257,56 @@ impl eframe::App for App{
                     ui.label("Personal token from My Fight → Octagon Sync");
                     ui.add(egui::TextEdit::singleline(&mut self.token_input).password(true).desired_width(f32::INFINITY));
                     ui.checkbox(&mut self.remember,"Remember in system credential vault");
-                    if ui.button("CONNECT").clicked(){self.connect(false);}
+                    ui.horizontal(|ui|{
+                        if ui.button("CONNECT").clicked(){self.connect(false);}
+                        if ui.button("Retry saved token").clicked(){self.connect(true);}
+                    });
                 });
             }
             ui.separator();
+            ui.horizontal_wrapped(|ui|{
+                #[cfg(windows)]
+                if ui.checkbox(&mut self.startup,"Start with Windows").on_hover_text("Open Sync at sign-in. Uploads still require consent.").changed() && !super::startup::set(self.startup){
+                    self.startup=super::startup::enabled();
+                    self.line("Windows could not change the startup entry.".into());
+                }
+                ui.add_enabled_ui(!active,|ui|{
+                    if ui.checkbox(&mut self.relay,"Try sync.143aim.club first").on_hover_text("Send the token and results to this alternate 143 endpoint. Fall back to 143aim.club on network errors.").changed(){
+                        super::PRIMARY_FIRST.store(false,Ordering::Relaxed);
+                        super::USE_RELAY.store(self.relay,Ordering::Relaxed);
+                    }
+                    #[cfg(windows)]
+                    if ui.checkbox(&mut self.offline,"UE4SS · Play Offline").changed(){
+                        self.consent=false;self.remove_confirm=false;
+                    }
+                });
+            });
+            if self.offline {
+                ui.add_enabled_ui(!active,|ui|{
+                    ui.label("Close the game. Select ue4ss in a separate Play Offline copy outside steamapps. UE4SS 4.0 required.");
+                    if ui.button("Choose ue4ss folder…").clicked(){
+                        if let Some(p)=rfd::FileDialog::new().pick_folder(){self.mod_root=Some(p);self.consent=false;self.remove_confirm=false;}
+                    }
+                    if let Some(root)=self.mod_root.clone(){
+                        ui.label(root.display().to_string());
+                        ui.horizontal(|ui|{
+                            if ui.button("Install offline mod").clicked(){
+                                let msg=match super::offline::install(&root){Ok(())=>"Mod ready. Start sync before launching Play Offline.".into(),Err(e)=>format!("Install failed: {e}")};
+                                self.line(msg);
+                            }
+                            if ui.button(if self.remove_confirm{"Confirm removal of mod and journals"}else{"Remove mod…"}).clicked(){
+                                if self.remove_confirm{
+                                    let msg=match super::offline::remove(&root){Ok(())=>"Mod removed.".into(),Err(e)=>format!("Removal stopped: {e}")};
+                                    self.line(msg);self.consent=false;
+                                }
+                                self.remove_confirm=!self.remove_confirm;
+                            }
+                            if self.remove_confirm&&ui.button("Cancel").clicked(){self.remove_confirm=false;}
+                        });
+                        ui.checkbox(&mut self.consent,"Send matched scores, task IDs, names, modes and times to 143");
+                    }
+                });
+            }else{
             ui.label("Aimbeast history location");
             if self.scanning.is_some(){ui.label("Looking for Aimbeast in Steam libraries…");}
             ui.add_enabled_ui(!active&&self.scanning.is_none(),|ui|{
@@ -264,23 +331,26 @@ impl eframe::App for App{
                         });
                 }
                 if let Some(folder)=&self.folder{ui.label(folder.display().to_string());}
-                ui.label("Only server-listed files for your current match are sent to 143aim.club, from Normal and the optional Ranked folder beside it.");
+                ui.label("Only server-listed files for your current match are sent to the selected 143 endpoint from Normal and the optional Ranked folder beside it.");
                 ui.add_enabled(self.folder.is_some(),egui::Checkbox::new(&mut self.consent,"Allow synchronization from Normal and its Ranked sibling"));
             });
+            }
+            let selected=if self.offline{self.mod_root.is_some()}else{self.folder.is_some()};
             ui.horizontal(|ui|{
-                if ui.add_enabled(!active&&self.token.is_some()&&self.folder.is_some()&&self.consent,egui::Button::new("START SYNC")).clicked(){self.start();}
+                if ui.add_enabled(!active&&self.token.is_some()&&selected&&self.consent,egui::Button::new("START SYNC")).clicked(){self.start();}
                 if ui.add_enabled(self.syncing&&!self.stopping,egui::Button::new("STOP")).clicked(){self.stop.store(true,Ordering::Relaxed);self.stopping=true;}
                 #[cfg(any(windows,target_os="linux"))]
                 if self.tray.is_some()&&ui.button("Minimize").clicked(){ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));}
                 if ui.button("Clear log").clicked(){self.log.clear();}
             });
             ui.separator();ui.label(egui::RichText::new("SESSION LOG").small().strong());
-            egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false,false]).show(ui,|ui|{for s in &self.log{ui.label(egui::RichText::new(s).monospace().size(12.0));}});
+            egui::ScrollArea::vertical().id_salt("log").max_height(164.0).stick_to_bottom(true).auto_shrink([false,false]).show(ui,|ui|{for s in &self.log{ui.label(egui::RichText::new(s).monospace().size(12.0));}});
+            });
         });
     }
 }
 pub fn launch()->eframe::Result<()>{
-    let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([610.0,650.0]).with_min_inner_size([480.0,500.0]),..Default::default()};
+    let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([660.0,740.0]).with_min_inner_size([530.0,540.0]),..Default::default()};
     eframe::run_native("143 Octagon Sync",options,Box::new(|cc|{
         let mut v=egui::Visuals::dark();v.panel_fill=egui::Color32::from_rgb(20,19,23);v.selection.bg_fill=egui::Color32::from_rgb(106,84,48);cc.egui_ctx.set_visuals(v);
         let mut app=App::default();

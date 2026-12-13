@@ -38,3 +38,6 @@ Name: "{autoprograms}\143 Octagon Sync"; Filename: "{app}\octagon-sync.exe"; Wor
 
 [Run]
 Filename: "{app}\octagon-sync.exe"; Description: "{cm:LaunchProgram,143 Octagon Sync}"; Flags: nowait postinstall skipifsilent
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "143 Octagon Sync"; Flags: dontcreatekey uninstalldeletevalue

@@ -53,10 +53,40 @@ folder does not interrupt Normal sync. The site decides whether it can verify
 a run; a local log alone does not prove the Ranked board or variant.
 
 The tray has Open, Stop and Quit on supported Windows/Linux desktops. Closing
-the window exits; no auto-start or background service is installed.
+the window exits. Startup is optional on Windows. No background service is installed.
 Folder and upload consent are not retained. Disconnect/forget removes the saved
 local credential; revoke it on the site to invalidate it everywhere. Linux GUI
 folder picking needs a working desktop file-picker portal; the CLI does not.
+
+## Optional desktop settings in 0.2.0
+
+- **Start with Windows** opens the client at sign-in for your account. It is off by
+  default. A saved token can reconnect your profile. Select a source and confirm
+  upload consent each session. Disable startup before moving or deleting a portable
+  copy. Setup uninstall removes the Sync Run value. If migrating from Lite, disable
+  its own startup checkbox before deleting Lite.
+- **Try sync.143aim.club first** is an opt-in route for players who cannot reach
+  the main site. Enable only once the organizer has announced the relay is live.
+  The same token, profile and submission requests can go to either 143 host for
+  this session. After a connection failure, time-out, HTTP 403, 408, 5xx or
+  malformed success response, the client tries the other address and prefers
+  the working one. A 401 or 429 stops that request without switching. Use
+  **Retry saved token** after changing the route. A token is still required.
+- **UE4SS · Play Offline** (experimental, Windows only) replaces history watching
+  for this session. Use a separate Play Offline copy outside steamapps with
+  UE4SS 4.0 already installed. Close the game, choose the ue4ss folder containing
+  Mods/mods.txt, click **Install offline mod**, allow sending results and start
+  sync. Launch the offline copy after the fight loads. Do not run Lite alongside Sync.
+  The bundled Lua script checks the local offline results HUD and Workshop ID,
+  then records the final score, task name, mode, duration and timestamp in
+  Mods/OctagonLite. The desktop client checks the active slot and revision and
+  submits matched runs with a repeatable ID. The token stays in the desktop client.
+  Review or scoring depends on the server. A lost connection can delay upload.
+  Keep Sync running and check receipts before the deadline. The game stops
+  recording if its heartbeat expires. To uninstall, close the game, stop sync,
+  select the same folder and confirm **Remove mod**. Modified scripts and
+  unprocessed journals prevent automatic removal. The Windows uninstaller
+  leaves the separate game directory alone.
 
 ## Updates
 
@@ -124,7 +154,8 @@ constitute a code signature or an independent security audit.
   game processes, or arbitrary JSON.
 - Uploads use the consented Normal and optional Ranked subdirectories, direct manifest names,
   bounded JSON, automatic history field validation, no redirects or proxy
-  discovery, and fixed HTTPS endpoint `https://143aim.club/api/octagon/desktop`.
+  discovery, and fixed HTTPS endpoint `https://143aim.club/api/octagon/desktop`
+  with optional GUI relay `https://sync.143aim.club/api/octagon/desktop`.
   Game file metadata are editable, not proof of identity. Do not use a folder
   under concurrent hostile control. A platform-specific race audit is pending.
 - Automatic history snapshots contain only the allowed score/date/stat fields
