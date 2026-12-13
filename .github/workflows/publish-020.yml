@@ -1,0 +1,56 @@
+name: Publish verified Octagon Sync 0.2.0
+on:
+  push:
+    branches: [release/publish-0.2.0]
+    paths: [.github/workflows/publish-020.yml]
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    if: github.repository == '143kmh/143-octagon-sync'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1627f52b8d311fb93ee0110f7a3f00e0964ddcc5
+          persist-credentials: false
+      - name: Verify and package the tested x64 builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "1627f52b8d311fb93ee0110f7a3f00e0964ddcc5"
+          test "$(gh api repos/{owner}/{repo}/actions/runs/49057624064 --jq .conclusion)" = success
+          mkdir assets
+          gh api repos/{owner}/{repo}/actions/artifacts/16652621135/zip > 0.zip
+          echo '71a7d3eb065fcb9e96d1cbd4b9cc6fbc2b006d305b4ebf0ffc1d588954eb6a99  0.zip' | sha256sum -c -
+          unzip -q 0.zip -d pkg0
+          gh api repos/{owner}/{repo}/actions/artifacts/16652247555/zip > 1.zip
+          echo '4a9ac204d20e463ae672d6da40b9cbe31ba6c1eb12e265cbdf9c83db0e3e4b67  1.zip' | sha256sum -c -
+          unzip -q 1.zip -d pkg1
+          gh api repos/{owner}/{repo}/actions/artifacts/16651953519/zip > 2.zip
+          echo '1615e486f97b64b7c0e65a295353e66a294db9d1b1d9ad9d9dcd073c3d9a67da  2.zip' | sha256sum -c -
+          unzip -q 2.zip -d pkg2
+          for d in pkg0 pkg2; do
+            (cd "$d" && sha256sum -c SHA256SUMS && grep -F "Source: $(git rev-parse HEAD)" BUILD.txt)
+            cp README.md "$d/"
+          done
+          mv pkg0/octagon-sync-gui pkg0/octagon-sync
+          chmod +x pkg0/octagon-sync
+          mv pkg2/octagon-sync-gui.exe pkg2/octagon-sync.exe
+          (cd pkg0 && sha256sum BUILD.txt Cargo.lock LICENSE README.md octagon-sync > SHA256SUMS && tar -czf ../assets/octagon-sync-linux-x64.tar.gz ./*)
+          (cd pkg2 && sha256sum BUILD.txt Cargo.lock LICENSE README.md octagon-sync.exe > SHA256SUMS && zip -q ../assets/octagon-sync-windows-x64.zip ./*)
+          cp pkg0/octagon-sync assets/octagon-sync-linux-x64
+          cp pkg1/octagon-sync-windows-x64-setup.exe assets/
+          (cd assets && sha256sum octagon-* > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Publish v0.2.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create v0.2.0 --target 1627f52b8d311fb93ee0110f7a3f00e0964ddcc5 --title "143 Octagon Sync v0.2.0" --notes "Windows and Linux x64. Adds optional start at Windows sign-in, saved-token retry, an optional alternative sync endpoint (requires server availability), and experimental Windows UE4SS support for separate Play Offline copies. Standard JSON sync remains the default. Windows binaries are unsigned. See README for setup and checksums." --draft assets/*
+          test "$(gh release view v0.2.0 --json assets --jq '.assets | length')" = 5
+          gh release edit v0.2.0 --draft=false --latest
