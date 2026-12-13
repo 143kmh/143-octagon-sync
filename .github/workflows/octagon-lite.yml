@@ -1,0 +1,64 @@
+name: Octagon Lite Windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['lite-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: lite
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: lite/go.mod
+          cache: false
+      - name: Test on Windows and build
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -notmatch '^lite-v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid Lite tag' }
+            if ($env:GITHUB_REF_NAME -ne (Get-Content VERSION -Raw).Trim()) { throw 'Tag does not match Lite VERSION' }
+          }
+          go test -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force ../lite-dist | Out-Null
+          $env:CGO_ENABLED = '0'
+          $env:GOARCH = 'amd64'
+          go build -trimpath -ldflags="-s -w -H=windowsgui" -o ../lite-dist/Octagon-Lite.exe .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash -Algorithm SHA256 ../lite-dist/Octagon-Lite.exe).Hash.ToLowerInvariant()
+          "$hash  Octagon-Lite.exe" | Set-Content -Encoding ascii ../lite-dist/SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: octagon-lite-windows-x64
+          path: lite-dist/
+          if-no-files-found: error
+  draft:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/lite-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: octagon-lite-windows-x64
+      - name: Create a draft, never publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release create "$TAG" --verify-tag --draft --latest=false \
+            --title "143 Octagon Lite ${TAG#lite-v}" \
+            --notes 'Draft. Require manual Aimbeast validation on Windows before publication. Windows binary is not Authenticode signed.' \
+            Octagon-Lite.exe SHA256SUMS

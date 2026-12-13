@@ -1,0 +1,21 @@
+sync.143aim.club {
+    @desktop {
+        method POST
+        path /api/octagon/desktop
+    }
+    handle @desktop {
+        request_body {
+            max_size 1572864
+        }
+        reverse_proxy 10.20.0.2:3000 {
+            header_up Host 143aim.club
+            header_up -CF-Connecting-IP
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-For {remote_host}
+            header_up -Cookie
+        }
+    }
+    handle {
+        respond 404
+    }
+}
