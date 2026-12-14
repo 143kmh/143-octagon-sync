@@ -93,6 +93,22 @@ impl App {
             let _=tx.send(Event::Finished);
         });
     }
+    fn refresh_fights(&mut self){
+        if self.receiver.is_some(){return;}
+        let Some(token)=self.token.clone() else{return;};
+        let (tx,rx)=mpsc::channel();self.receiver=Some(rx);
+        thread::spawn(move||{
+            let result=(||->super::Result<Manifest>{
+                let client=Client::builder().https_only(true).redirect(Policy::none()).no_proxy().timeout(Duration::from_secs(15)).build()?;
+                request(&client,&token,&manifest_request(None))
+            })();
+            match result{
+                Ok(m)=>{let _=tx.send(Event::Manifest(m));}
+                Err(e)=>{let _=tx.send(Event::Line(format!("Fight refresh failed: {e}")));if e.to_string().starts_with("HTTP 401"){let _=tx.send(Event::InvalidToken);}}
+            }
+            let _=tx.send(Event::Finished);
+        });
+    }
     fn find_folders(&mut self, root:Option<PathBuf>){
         if self.scanning.is_some(){return;}
         self.consent=false;
@@ -236,9 +252,11 @@ impl eframe::App for App{
                         ui.label(format!("{} · {} ELO · {}",m.profile.division.as_deref().unwrap_or("Unranked"),m.profile.elo.map(|n|n.to_string()).unwrap_or("—".into()),m.profile.status));
                     });
                 });
+                let extra=m.v2_fights.as_deref().unwrap_or(&[]);
+                ui.horizontal(|ui|{ui.label(egui::RichText::new(format!("ACTIVE FIGHTS · {}",usize::from(m.fight.is_some())+extra.len())).strong());});
                 if let Some(f)=&m.fight{
                     ui.group(|ui|{
-                        ui.label(format!("WEEK {} · {}",f.week,f.state));
+                        ui.label(format!("REGULAR · WEEK {} · {}",f.week,f.state));
                         ui.heading(format!("vs {}",f.opponents.iter().map(|o|o.nickname.as_str()).collect::<Vec<_>>().join(" / ")));
                         ui.label(format!("Deadline: {}",f.cutoff));
                         for s in &f.scenarios{
@@ -250,8 +268,40 @@ impl eframe::App for App{
                         }
                         if f.scenarios.is_empty(){ui.label("Waiting for draft.");}
                     });
-                }else{ui.label("No active fight. When sync is running, the next fight is discovered automatically.");}
-                if ui.add_enabled(!active,egui::Button::new("Disconnect / forget token")).clicked(){self.forget();}
+                }
+                for f in extra{
+                    ui.push_id(&f.id,|ui|ui.group(|ui|{
+                        let mode=match f.mode.as_str(){"BLITZ_3"=>"BLITZ · 3H","BLITZ_12"=>"BLITZ · 12H","RAPID"=>"RAPID","CHAMPIONSHIP"=>"CHAMPIONSHIP",other=>other};
+                        ui.label(egui::RichText::new(format!("{} · {}",mode,f.state)).color(egui::Color32::from_rgb(207,174,105)).strong());
+                        ui.heading(format!("vs {}",f.opponent));
+                        ui.label(format!("Deadline: {}",f.cutoff));
+                        if f.state=="FINALIZING"{ui.label(format!("Grace deadline: {}",f.finalize_at));}
+                        for s in &f.scenarios{
+                            ui.separator();
+                            ui.label(format!("{} · {} · {}",s.slot,s.name,s.play_mode.to_uppercase()));
+                            ui.horizontal_wrapped(|ui|{
+                                ui.label("You");
+                                ui.label(egui::RichText::new(s.score.as_deref().unwrap_or("—")).strong());
+                                ui.label("vs");
+                                ui.label(egui::RichText::new(s.opponent_score.as_deref().unwrap_or("—")).strong());
+                                ui.label(&f.opponent);
+                            });
+                            if s.cutoff!=f.cutoff{ui.label(egui::RichText::new(format!("Scenario deadline: {}",s.cutoff)).small().weak());}
+                        }
+                    }));
+                }
+                if m.v2_fights.is_none()&&m.v2_mod.is_some(){
+                    ui.label("The server has not enabled multi-fight display yet. V2 score sync can still run.");
+                }else if m.fight.is_none()&&extra.is_empty(){
+                    ui.label("No active fight. When sync is running, the next fight is discovered automatically.");
+                }
+                let mut refresh=false;
+                let mut forget=false;
+                ui.horizontal(|ui|{
+                    refresh=ui.add_enabled(!active,egui::Button::new("Refresh fights")).clicked();
+                    forget=ui.add_enabled(!active,egui::Button::new("Disconnect / forget token")).clicked();
+                });
+                if forget{self.forget();}else if refresh{self.refresh_fights();}
             }else{
                 ui.add_enabled_ui(!active,|ui|{
                     ui.label("Personal token from My Fight → Octagon Sync");
@@ -331,7 +381,7 @@ impl eframe::App for App{
                         });
                 }
                 if let Some(folder)=&self.folder{ui.label(folder.display().to_string());}
-                ui.label("Only server-listed files for your current match are sent to the selected 143 endpoint from Normal and the optional Ranked folder beside it.");
+                ui.label("Only server-listed files for your active fights are sent to the selected 143 endpoint from Normal and the optional Ranked folder beside it.");
                 ui.add_enabled(self.folder.is_some(),egui::Checkbox::new(&mut self.consent,"Allow synchronization from Normal and its Ranked sibling"));
             });
             }

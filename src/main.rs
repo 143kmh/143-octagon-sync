@@ -172,7 +172,13 @@ struct Scenario {
 struct Fight {
     #[cfg(feature="gui")] #[serde(rename="modPolicy")] mod_policy:Option<String>, id:String, week:u32, state:String, cutoff:String, opponents:Vec<Opponent>, scenarios:Vec<Scenario> }
 #[derive(Deserialize, Clone)]
-struct Manifest { profile:Profile, #[serde(rename="match")] fight:Option<Fight>, targets:Vec<Target>, #[serde(rename="v2Targets",default)] v2_targets:Vec<V2Target>, #[serde(rename="v2Mod",default)] v2_mod:Option<Fight> }
+struct Manifest { profile:Profile, #[serde(rename="match")] fight:Option<Fight>, targets:Vec<Target>, #[serde(rename="v2Targets",default)] v2_targets:Vec<V2Target>, #[serde(rename="v2Mod",default)] v2_mod:Option<Fight>, #[serde(rename="v2Fights",default)] v2_fights:Option<Vec<DisplayFight>> }
+#[derive(Deserialize, Clone)]
+#[serde(rename_all="camelCase")]
+struct DisplayFight { id:String, mode:String, state:String, opponent:String, cutoff:String, finalize_at:String, scenarios:Vec<DisplaySlot> }
+#[derive(Deserialize, Clone)]
+#[serde(rename_all="camelCase")]
+struct DisplaySlot { slot:u32, name:String, play_mode:String, score:Option<String>, opponent_score:Option<String>, cutoff:String }
 #[derive(Deserialize, Clone)]
 #[serde(rename_all="camelCase")]
 struct V2Target { scenario_id:String, board:String, filename:String, window_key:String }
@@ -683,6 +689,23 @@ mod tests {
     }
 }
 
+#[test]
+fn v2_display_manifest_is_backward_compatible(){
+    let old=serde_json::json!({"profile":{"nickname":"QA","elo":null,"division":null,"status":"ACTIVE","avatarKey":null},"match":null,"targets":[]});
+    let m:Manifest=serde_json::from_value(old.clone()).unwrap();
+    assert!(m.v2_fights.is_none());
+    let mut next=old;
+    next["v2Fights"]=serde_json::json!([
+        {"id":"a","mode":"BLITZ_3","state":"ACTIVE","opponent":"Player A","cutoff":"2026-12-14T12:00:00Z","finalizeAt":"2026-12-14T12:30:00Z","scenarios":[{"slot":1,"name":"Target Galaxy","playMode":"normal","score":"1450","opponentScore":"1390","cutoff":"2026-12-14T12:00:00Z"}]},
+        {"id":"b","mode":"RAPID","state":"FINALIZING","opponent":"Player B","cutoff":"2026-12-14T10:00:00Z","finalizeAt":"2026-12-14T11:00:00Z","scenarios":[{"slot":1,"name":"Clover","playMode":"ranked","score":null,"opponentScore":"1000","cutoff":"2026-12-14T10:00:00Z"}]}
+    ]);
+    let m:Manifest=serde_json::from_value(next).unwrap();
+    assert!(m.fight.is_none());
+    let fights=m.v2_fights.unwrap();
+    assert_eq!(fights.len(),2);
+    assert_eq!(fights[0].scenarios[0].score.as_deref(),Some("1450"));
+    assert_eq!(fights[1].state,"FINALIZING");
+}
 #[test] fn retry_only_network_errors(){
  for code in [403,408,502,503] {assert!(can_retry(code));}
  for code in [401,409,422,429,302] {assert!(!can_retry(code));}

@@ -88,6 +88,12 @@ folder picking needs a working desktop file-picker portal; the CLI does not.
   unprocessed journals prevent automatic removal. The Windows uninstaller
   leaves the separate game directory alone.
 
+## Changes in 0.2.2
+
+- Display all accepted active Rapid, Blitz (3h/12h) and Championship fights alongside Regular, with opponents, scenarios, server-confirmed scores and deadlines.
+- Keep finalizing fights visible until settlement, even when the upload window is closed. Refresh fights manually while connected but not syncing; active sync refreshes automatically.
+- Older servers remain compatible; the additional cards require the updated 143 server manifest.
+
 ## Changes in 0.2.1
 
 - Sync scans only current authorized history files every 500 ms instead of every 30 seconds; unchanged data is not uploaded. Fight manifests refresh every 15 seconds independently of local scans.

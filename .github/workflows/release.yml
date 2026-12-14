@@ -41,7 +41,7 @@ jobs:
             commit="$GITHUB_SHA"
             RELEASE_TAG="v$(git show "$commit:Cargo.toml" | python -c 'import sys,tomllib; print(tomllib.loads(sys.stdin.read())["package"]["version"])')"
             # Never overwrite an existing stable version or publish another version from this opt-in.
-            [[ "$RELEASE_TAG" == v0.2.1 ]]
+            [[ "$RELEASE_TAG" == v0.2.2 ]]
             if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
               echo "Release tag already exists; use manual workflow." >&2
               exit 1
@@ -126,7 +126,7 @@ jobs:
         run: |
           sha256sum octagon-sync-linux-x64 octagon-sync-linux-x64.tar.gz octagon-sync-windows-x64.zip octagon-sync-windows-x64-setup.exe > SHA256SUMS
           sha256sum -c SHA256SUMS
-      - name: Publish verified 0.2.1 or create manual draft
+      - name: Publish verified 0.2.2 or create manual draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
