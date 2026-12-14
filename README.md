@@ -88,6 +88,13 @@ folder picking needs a working desktop file-picker portal; the CLI does not.
   unprocessed journals prevent automatic removal. The Windows uninstaller
   leaves the separate game directory alone.
 
+## Changes in 0.2.1
+
+- Sync scans only current authorized history files every 500 ms instead of every 30 seconds; unchanged data is not uploaded. Fight manifests refresh every 15 seconds independently of local scans.
+- Offline mod journal is drained every second; capture manifest refreshes every 15 seconds. Unchanged heartbeat files are not rewritten every tick.
+- Uploads back off after failures (65 seconds on HTTP 429). The local polling interval is not an end-to-end guarantee: game writes, server processing and website refresh still determine visible latency.
+- V2 multi-fight protocol remains backward compatible when the server has not enabled V2.
+
 ## Updates
 
 The GUI checks the latest published stable GitHub release on startup and every

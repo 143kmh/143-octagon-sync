@@ -14,7 +14,7 @@ fn can_retry(code:u16)->bool{matches!(code,403|408|500..=599)}
 use cap_std::{ambient_authority, fs::Dir};
 use reqwest::{blocking::Client, redirect::Policy};
 use serde::{Deserialize, Serialize};
-use std::{env, error::Error, io::{self, Read, Write}, path::{Component, Path}, time::Duration};
+use std::{env, error::Error, io::{self, Read, Write}, path::{Component, Path}, time::{Duration,Instant}};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const ENDPOINT: &str = "https://143aim.club/api/octagon/desktop";
@@ -305,23 +305,67 @@ fn start_watch(folder: Option<&str>, match_id: Option<&str>) -> Result<()> {
 trait WatchTransport {
     fn manifest(&mut self, body: &serde_json::Value) -> Result<Manifest>;
     fn observe(&mut self, body: &serde_json::Value) -> Result<Observation>;
+    fn manifest_is_fresh(&self)->bool {true}
+    fn ready_to_observe(&self)->bool {true}
 }
 
-struct HttpWatch<'a> { client: Client, token: &'a str }
+// Local file scans and server manifest refreshes deliberately have separate clocks.
+const FILE_POLL:Duration=Duration::from_millis(500);
+const MANIFEST_POLL:Duration=Duration::from_secs(15);
+const RATE_BACKOFF:Duration=Duration::from_secs(65);
+struct HttpWatch<'a> {
+    client: Client, token: &'a str,
+    cached:Option<Manifest>, manifest_error:Option<String>,
+    next_manifest:Instant, next_observe:Instant, fresh:bool,
+}
 impl WatchTransport for HttpWatch<'_> {
     fn manifest(&mut self, body: &serde_json::Value) -> Result<Manifest> {
-        request(&self.client, self.token, body)
+        self.fresh=false;
+        if Instant::now()<self.next_manifest {
+            return self.cached.clone().ok_or_else(||self.manifest_error.clone().unwrap_or_else(||"Manifest unavailable".into()).into());
+        }
+        let result:Result<Manifest>=request(&self.client,self.token,body);
+        match result {
+            Ok(m)=>{
+                self.next_manifest=Instant::now()+MANIFEST_POLL;
+                self.cached=Some(m.clone());self.manifest_error=None;self.fresh=true;
+                Ok(m)
+            }
+            Err(e)=>{
+                let msg=e.to_string();
+                self.next_manifest=Instant::now()+if msg.starts_with("HTTP 429"){RATE_BACKOFF}else{MANIFEST_POLL};
+                self.cached=None;self.manifest_error=Some(msg);
+                Err(e)
+            }
+        }
     }
     fn observe(&mut self, body: &serde_json::Value) -> Result<Observation> {
-        request(&self.client, self.token, body)
+        let result:Result<Observation>=request(&self.client,self.token,body);
+        if let Err(e)=&result{
+            let msg=e.to_string();
+            // Never retry a failing upload twice per second, including on a relay outage.
+            self.next_observe=Instant::now()+if msg.starts_with("HTTP 429"){RATE_BACKOFF}else{Duration::from_secs(3)};
+        }
+        result
     }
+    fn manifest_is_fresh(&self)->bool {self.fresh}
+    fn ready_to_observe(&self)->bool {Instant::now()>=self.next_observe}
 }
 
+fn cached_history(cache:&mut std::collections::HashMap<(String,String),(String,String)>,board:&str,name:&str,raw:&str)->Option<String>{
+    let key=(board.to_owned(),name.to_owned());
+    if let Some((original,normalized))=cache.get(&key){
+        if original==raw{return Some(normalized.clone());}
+    }
+    let normalized=normalized_history(raw)?;
+    cache.insert(key,(raw.to_owned(),normalized.clone()));
+    Some(normalized)
+}
 fn wait_for_poll(stop: &std::sync::atomic::AtomicBool) {
     use std::sync::atomic::Ordering;
-    for _ in 0..120 {
+    for _ in 0..2 {
         if stop.load(Ordering::Relaxed) { break; }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(FILE_POLL/2);
     }
 }
 
@@ -331,7 +375,10 @@ fn watch_loop(dirs: &HistoryDirs, match_id: Option<&str>, token: &str,
               stop: &std::sync::atomic::AtomicBool, log: impl FnMut(String), update:impl FnMut(&Manifest)) -> Result<()> {
     let client = Client::builder().https_only(true).redirect(Policy::none()).no_proxy()
         .timeout(Duration::from_secs(15)).build()?;
-    watch_with_transport(dirs, match_id, stop, &mut HttpWatch { client, token }, log, update, wait_for_poll)
+    watch_with_transport(dirs, match_id, stop, &mut HttpWatch {
+        client, token, cached:None, manifest_error:None,
+        next_manifest:Instant::now(),next_observe:Instant::now(),fresh:false
+    }, log, update, wait_for_poll)
 }
 
 fn watch_with_transport(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::sync::atomic::AtomicBool,
@@ -344,6 +391,7 @@ fn watch_with_transport(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::
     let mut current_match:Option<String>=None;
     let mut last_v2=std::collections::HashMap::<(String,String,String),(String,String)>::new();
     let mut waiting_v2=std::collections::HashSet::<(String,String,String)>::new();
+    let mut parsed=std::collections::HashMap::<(String,String),(String,String)>::new();
     let mut manifest_error:Option<String>=None;
     while !stop.load(Ordering::Relaxed) {
         let body=manifest_request(match_id);
@@ -351,20 +399,22 @@ fn watch_with_transport(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::
             Ok(manifest) => {
                 if manifest_error.take().is_some(){log("Manifest connection recovered.".into());}
                 if manifest.targets.len() > 6 { return Err("Unexpected manifest size".into()); }
-                update(&manifest);
+                if transport.manifest_is_fresh(){update(&manifest);}
+                if !transport.ready_to_observe(){wait(stop);continue;}
                 if manifest.v2_targets.len()>40 {return Err("Unexpected V2 manifest size".into());}
+                parsed.retain(|(board,name),_|manifest.targets.iter().any(|t|&t.board==board&&&t.filename==name)||manifest.v2_targets.iter().any(|t|&t.board==board&&&t.filename==name));
                 let v2_enabled=manifest.v2_mod.is_some();
                 if v2_enabled {
                     last_v2.retain(|(id,board,name),_|manifest.v2_targets.iter().any(|t|&t.scenario_id==id&&&t.board==board&&&t.filename==name));
                     waiting_v2.retain(|(id,board,name)|manifest.v2_targets.iter().any(|t|&t.scenario_id==id&&&t.board==board&&&t.filename==name));
                     let ranked=manifest.v2_targets.iter().any(|t|t.board=="Ranked").then(||dirs.ranked()).flatten();
                     for t in &manifest.v2_targets {
-                        if stop.load(Ordering::Relaxed){break;}
+                        if stop.load(Ordering::Relaxed)||!transport.ready_to_observe(){break;}
                         if !valid_name(&t.filename)||t.scenario_id.is_empty()||t.scenario_id.len()>20||!t.scenario_id.bytes().all(|b|b.is_ascii_digit())||t.window_key.len()!=64{continue;}
                         let dir=match t.board.as_str(){"Normal"=>&dirs.normal,"Ranked"=>{let Some(dir)=&ranked else{continue;};dir},_=>continue};
                         let key=(t.scenario_id.clone(),t.board.clone(),t.filename.clone());
                         let file=match read_run(dir,&t.filename){Ok(f)=>f,Err(_)=>{if waiting_v2.insert(key){log(format!("Waiting for V2 history: {}",t.filename));}continue;}};
-                        let Some(raw)=normalized_history(&file.raw) else{continue;};
+                        let Some(raw)=cached_history(&mut parsed,&t.board,&file.filename,&file.raw) else{continue;};
                         waiting_v2.remove(&key);
                         if last_v2.get(&key).is_some_and(|(prev,window)|prev==&raw&&window==&t.window_key){continue;}
                         if raw.len()>MAX_FILE{continue;}
@@ -385,7 +435,7 @@ fn watch_with_transport(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::
                 let ranked = manifest.targets.iter().any(|t| t.board == "Ranked")
                     .then(|| dirs.ranked()).flatten();
                 for t in manifest.targets {
-                    if stop.load(Ordering::Relaxed) { break; }
+                    if stop.load(Ordering::Relaxed)||!transport.ready_to_observe() { break; }
                     if !valid_name(&t.filename) || !(1..=3).contains(&t.slot) || t.revision == 0 { continue; }
                     let dir = match t.board.as_str() {
                         "Normal" => &dirs.normal,
@@ -397,7 +447,7 @@ fn watch_with_transport(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::
                         Ok(f) => f,
                         Err(_) => { if waiting.insert(key) { log(format!("Waiting for readable history: {}", t.filename)); } continue; }
                     };
-                    let Some(raw) = normalized_history(&file.raw) else {
+                    let Some(raw) = cached_history(&mut parsed,&t.board,&file.filename,&file.raw) else {
                         if waiting.insert(key) { log(format!("Rejected non-Aimbeast history: {}", t.filename)); }
                         continue;
                     };

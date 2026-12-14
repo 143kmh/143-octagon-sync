@@ -250,6 +250,9 @@ pub fn watch(
     let mut card = None;
     let mut pending = std::collections::HashMap::<(String, u64, u64), f64>::new();
     let mut refresh = Instant::now();
+    let mut arm_due=Instant::now();
+    let mut status_due=Instant::now();
+    let mut last_status=String::new();
     let mut status = "READY".to_owned();
     while !stop.load(Ordering::Relaxed) {
         let tick = (|| -> Result<()> {
@@ -272,7 +275,8 @@ pub fn watch(
                     status = "WAITING".into();
                 }
                 card = next;
-                refresh = Instant::now() + Duration::from_secs(50);
+                refresh = Instant::now() + Duration::from_secs(15);
+                arm_due=Instant::now();
                 if (status == "RETRY" || status == "WAITING") && card.is_some() {
                     status = "READY".into()
                 }
@@ -282,7 +286,7 @@ pub fn watch(
             }
             if let Some(f) = &card {
                 let key = hash(&format!("{}:{}", hash(token), f.id));
-                session.arm(f, &key)?;
+                if Instant::now()>=arm_due{session.arm(f, &key)?;arm_due=Instant::now()+Duration::from_secs(15);}
                 if let Some(msg) = send_next(&session.0, f, &key, |body| {
                     let index = (
                         key.clone(),
@@ -305,10 +309,13 @@ pub fn watch(
                     status = msg;
                 }
             }
-            session.status(&status)
+            if status!=last_status||Instant::now()>=status_due{
+                session.status(&status)?;last_status=status.clone();status_due=Instant::now()+Duration::from_secs(10);
+            }
+            Ok(())
         })();
         let delay = match tick {
-            Ok(()) => 8,
+            Ok(()) => 1,
             Err(e) if e.to_string().starts_with("HTTP 401") => {
                 return Err("Token expired or revoked".into())
             }
