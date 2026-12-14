@@ -161,24 +161,25 @@ fn payload(f: &Fight, key: &str, line: &str) -> Option<Value> {
     }
     let slot = a[3].parse::<u8>().ok()?;
     let revision = a[4].parse::<u32>().ok()?;
+    let v2=f.id=="octagon-v2";
+    if a[2].is_empty()||a[2].len()>20||!a[2].bytes().all(|b|b.is_ascii_digit()){return None;}
     let task = f.scenarios.iter().find(|t| {
         t.slot == slot && t.revision == Some(revision) && t.scenario_id.as_deref() == Some(a[2])
-    })?;
+    });
+    if !v2&&task.is_none(){return None;}
     let score = a[6].parse::<f64>().ok()?;
     if !score.is_finite() || score <= 0.0 || !matches!(a[5], "normal" | "ranked") {
         return None;
     }
     if f.mod_policy.as_deref() == Some("PENDING")
-        && task
-            .score
-            .as_ref()
+        && task.and_then(|t|t.score.as_ref())
             .and_then(|v| v.parse::<f64>().ok())
             .is_some_and(|v| v >= score)
     {
         return None;
     }
     Some(
-        json!({"action":"modRun","matchId":f.id,"slot":slot,"revision":revision,"scenarioId":a[2],"playMode":a[5],"score":a[6],"seconds":a[7].parse::<u32>().ok()?,"endedAt":a[0].parse::<u64>().ok()?,"name":a[8],"runId":hash(&format!("{key}.runs{line}"))}),
+        json!({"action":if v2{"v2ModRun"}else{"modRun"},"matchId":f.id,"slot":slot,"revision":revision,"scenarioId":a[2],"playMode":a[5],"score":a[6],"seconds":a[7].parse::<u32>().ok()?,"endedAt":a[0].parse::<u64>().ok()?,"name":a[8],"runId":hash(&format!("{key}.runs{line}"))}),
     )
 }
 fn send_next(
@@ -256,10 +257,11 @@ pub fn watch(
                 let m: Manifest = request(
                     &client,
                     token,
-                    &json!({"action":"manifest","mod":true,"historyBoards":["Normal","Ranked"]}),
+                    &json!({"action":"manifest","mod":true,"historyBoards":["Normal","Ranked"],"v2":true}),
                 )?;
                 update(&m);
-                if let Some(f) = &m.fight {
+                let next=m.v2_mod.or(m.fight);
+                if let Some(f) = &next {
                     if !matches!(f.mod_policy.as_deref(), Some("COUNTED" | "PENDING")) {
                         let _ = fs::remove_file(session.0.join("active.txt"));
                         card = None;
@@ -269,7 +271,7 @@ pub fn watch(
                     let _ = fs::remove_file(session.0.join("active.txt"));
                     status = "WAITING".into();
                 }
-                card = m.fight;
+                card = next;
                 refresh = Instant::now() + Duration::from_secs(50);
                 if (status == "RETRY" || status == "WAITING") && card.is_some() {
                     status = "READY".into()

@@ -172,7 +172,10 @@ struct Scenario {
 struct Fight {
     #[cfg(feature="gui")] #[serde(rename="modPolicy")] mod_policy:Option<String>, id:String, week:u32, state:String, cutoff:String, opponents:Vec<Opponent>, scenarios:Vec<Scenario> }
 #[derive(Deserialize, Clone)]
-struct Manifest { profile:Profile, #[serde(rename="match")] fight:Option<Fight>, targets:Vec<Target> }
+struct Manifest { profile:Profile, #[serde(rename="match")] fight:Option<Fight>, targets:Vec<Target>, #[serde(rename="v2Targets",default)] v2_targets:Vec<V2Target>, #[serde(rename="v2Mod",default)] v2_mod:Option<Fight> }
+#[derive(Deserialize, Clone)]
+#[serde(rename_all="camelCase")]
+struct V2Target { scenario_id:String, board:String, filename:String, window_key:String }
 #[derive(Deserialize, Clone)]
 struct Target { slot: u8, revision: u32, filename: String, board: String }
 #[derive(Deserialize)]
@@ -245,6 +248,7 @@ impl HistoryDirs {
 
 fn manifest_request(match_id: Option<&str>) -> serde_json::Value {
     let mut body = serde_json::json!({"action":"manifest","historyBoards":["Normal","Ranked"]});
+    if match_id.is_none() { body["v2"]=serde_json::json!(true); }
     if let Some(id) = match_id { body["matchId"] = serde_json::json!(id); }
     body
 }
@@ -338,6 +342,8 @@ fn watch_with_transport(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::
     let mut last: std::collections::HashMap<(u8,u32,String,String), String> = Default::default();
     let mut waiting = std::collections::HashSet::new();
     let mut current_match:Option<String>=None;
+    let mut last_v2=std::collections::HashMap::<(String,String,String),(String,String)>::new();
+    let mut waiting_v2=std::collections::HashSet::<(String,String,String)>::new();
     let mut manifest_error:Option<String>=None;
     while !stop.load(Ordering::Relaxed) {
         let body=manifest_request(match_id);
@@ -346,6 +352,30 @@ fn watch_with_transport(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::
                 if manifest_error.take().is_some(){log("Manifest connection recovered.".into());}
                 if manifest.targets.len() > 6 { return Err("Unexpected manifest size".into()); }
                 update(&manifest);
+                if manifest.v2_targets.len()>40 {return Err("Unexpected V2 manifest size".into());}
+                let v2_enabled=manifest.v2_mod.is_some();
+                if v2_enabled {
+                    last_v2.retain(|(id,board,name),_|manifest.v2_targets.iter().any(|t|&t.scenario_id==id&&&t.board==board&&&t.filename==name));
+                    waiting_v2.retain(|(id,board,name)|manifest.v2_targets.iter().any(|t|&t.scenario_id==id&&&t.board==board&&&t.filename==name));
+                    let ranked=manifest.v2_targets.iter().any(|t|t.board=="Ranked").then(||dirs.ranked()).flatten();
+                    for t in &manifest.v2_targets {
+                        if stop.load(Ordering::Relaxed){break;}
+                        if !valid_name(&t.filename)||t.scenario_id.is_empty()||t.scenario_id.len()>20||!t.scenario_id.bytes().all(|b|b.is_ascii_digit())||t.window_key.len()!=64{continue;}
+                        let dir=match t.board.as_str(){"Normal"=>&dirs.normal,"Ranked"=>{let Some(dir)=&ranked else{continue;};dir},_=>continue};
+                        let key=(t.scenario_id.clone(),t.board.clone(),t.filename.clone());
+                        let file=match read_run(dir,&t.filename){Ok(f)=>f,Err(_)=>{if waiting_v2.insert(key){log(format!("Waiting for V2 history: {}",t.filename));}continue;}};
+                        let Some(raw)=normalized_history(&file.raw) else{continue;};
+                        waiting_v2.remove(&key);
+                        if last_v2.get(&key).is_some_and(|(prev,window)|prev==&raw&&window==&t.window_key){continue;}
+                        if raw.len()>MAX_FILE{continue;}
+                        let body=serde_json::json!({"action":"v2Observe","scenarioId":t.scenario_id,"filename":file.filename,"raw":raw,"board":t.board});
+                        match transport.observe(&body){
+                            Ok(o)=>{log(format!("V2 {}: {} · {} new runs · score {}",t.filename,o.state,o.new_runs,o.score.as_deref().unwrap_or("—")));last_v2.insert(key,(raw,t.window_key.clone()));}
+                            Err(e)=>{if e.to_string().starts_with("HTTP 401"){return Err("Token expired or revoked".into());}log(format!("V2 {}: {e}",t.filename));}
+                        }
+                    }
+                    wait(stop);continue;
+                }
                 let new_id=manifest.fight.as_ref().map(|m|m.id.clone());
                 if current_match!=new_id {last.clear();waiting.clear();current_match=new_id.clone();log(match &new_id {Some(_)=>"Current fight updated".into(),None=>"No active fight; idle".into()});}
                 let Some(active_id)=new_id else {wait(stop);continue;};
