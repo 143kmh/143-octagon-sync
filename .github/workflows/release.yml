@@ -1,8 +1,5 @@
 name: Build stable Octagon Sync release draft
 on:
-  push:
-    branches: [main]
-    paths: [Cargo.toml]
   workflow_dispatch:
     inputs:
       tag:
@@ -33,23 +30,11 @@ jobs:
       - id: tag
         env:
           RELEASE_TAG: ${{ inputs.tag }}
-          EVENT_NAME: ${{ github.event_name }}
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == push ]]; then
-            commit="$GITHUB_SHA"
-            RELEASE_TAG="v$(git show "$commit:Cargo.toml" | python -c 'import sys,tomllib; print(tomllib.loads(sys.stdin.read())["package"]["version"])')"
-            # Never overwrite an existing stable version or publish another version from this opt-in.
-            [[ "$RELEASE_TAG" == v0.2.2 ]]
-            if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
-              echo "Release tag already exists; use manual workflow." >&2
-              exit 1
-            fi
-          else
-            commit="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
-          fi
           [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          commit="$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")"
           git merge-base --is-ancestor "$commit" origin/main
           git show "$commit:Cargo.lock" > /dev/null
           git show "$commit:Cargo.toml" | python -c '
@@ -111,7 +96,7 @@ jobs:
           path: dist/release/${{ matrix.asset }}
           if-no-files-found: error
   draft:
-    if: ${{ github.event_name == 'push' || inputs.create_draft }}
+    if: ${{ inputs.create_draft }}
     needs: [validate, build]
     runs-on: ubuntu-24.04
     permissions:
@@ -126,18 +111,14 @@ jobs:
         run: |
           sha256sum octagon-sync-linux-x64 octagon-sync-linux-x64.tar.gz octagon-sync-windows-x64.zip octagon-sync-windows-x64-setup.exe > SHA256SUMS
           sha256sum -c SHA256SUMS
-      - name: Publish verified 0.2.2 or create manual draft
+      - name: Create an unpublished draft from the reviewed tag
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
-          RELEASE_COMMIT: ${{ needs.validate.outputs.commit }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          args=(--verify-tag --draft)
-          if [[ "$EVENT_NAME" == push ]]; then args=(--target "$RELEASE_COMMIT" --latest); fi
-          gh release create "$RELEASE_TAG" "${args[@]}" --title "143 Octagon Sync $RELEASE_TAG" --generate-notes \
+          gh release create "$RELEASE_TAG" --verify-tag --draft --title "143 Octagon Sync $RELEASE_TAG" --generate-notes \
             release-assets/octagon-sync-linux-x64 \
             release-assets/octagon-sync-linux-x64.tar.gz \
             release-assets/octagon-sync-windows-x64-setup.exe \

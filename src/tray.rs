@@ -13,12 +13,12 @@ impl Tray {
         menu.append_items(&[&open,&pause,&exit])?;
         let open_id=open.id().clone();let pause_id=pause.id().clone();let exit_id=exit.id().clone();
         let show=Arc::new(AtomicBool::new(false));let quit=Arc::new(AtomicBool::new(false));
-        // Small gold octagon, generated locally without image files.
+        // Small engraved lilac octagon, generated locally without image files.
         let mut rgba=Vec::with_capacity(32*32*4);
         for y in 0i32..32 {for x in 0i32..32{
             let a=(x-15).abs();let b=(y-15).abs();
-            let inside=a<=12&&b<=12&&a+b<=18;
-            rgba.extend_from_slice(if inside{&[207,174,105,255]}else{&[0,0,0,0]});
+            let outer=a<=12&&b<=12&&a+b<=18;let inner=a<=9&&b<=9&&a+b<=13;
+            rgba.extend_from_slice(if outer&&!inner||a+b<4{&[199,173,223,255]}else if inner{&[49,42,61,255]}else{&[0,0,0,0]});
         }}
         let icon=Icon::from_rgba(rgba,32,32)?;
         let tray=TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("143 Octagon Sync").with_icon(icon).build()?;

@@ -47,6 +47,9 @@ jobs:
         shell: bash
         run: |
           python scripts/test_discovery.py
+          suffix=""
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then suffix=".exe"; fi
+          python scripts/test_cli_contract.py "dist/cli/octagon-sync-cli${suffix}"
           python scripts/package_release.py
       - name: Build and test the Windows installer
         if: runner.os == 'Windows'

@@ -16,7 +16,9 @@ impl ksni::Tray for Item {
         let mut data=Vec::with_capacity(32*32*4);
         for y in 0i32..32 {for x in 0i32..32{
             let a=(x-15).abs();let b=(y-15).abs();
-            data.extend_from_slice(if a<=12&&b<=12&&a+b<=18{&[255,207,174,105]}else{&[0,0,0,0]});
+            let outer=a<=12&&b<=12&&a+b<=18;
+            let inner=a<=9&&b<=9&&a+b<=13;
+            data.extend_from_slice(if outer&&!inner||a+b<4{&[255,199,173,223]}else if inner{&[255,49,42,61]}else{&[0,0,0,0]});
         }}
         vec![ksni::Icon{width:32,height:32,data}]
     }

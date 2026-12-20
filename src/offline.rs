@@ -1,5 +1,5 @@
 //! Optional UE4SS integration. No game process access from the desktop client.
-use super::{request, AtomicBool, Client, Duration, Fight, Manifest, Ordering, Policy, Result};
+use super::{request, AtomicBool, Client, Duration, Fight, Manifest, Ordering, Policy, Result, SyncSignal};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -195,15 +195,38 @@ fn send_next(
     if !regular(&file) {
         return Err("Expected regular run journal".into());
     }
-    let pos = offset(dir, key)?;
+    let mut pos = offset(dir, key)?;
     let mut file = fs::File::open(file)?;
+    if file.metadata()?.len()<pos {
+        // The journal was truncated (e.g. game restored a backup). Re-read
+        // from zero; the idempotency key derives from the original line.
+        pos=0;
+        replace(dir,&format!("{key}.pos"),"0")?;
+    }
     file.seek(SeekFrom::Start(pos))?;
     let mut line = Vec::new();
-    BufReader::new(file.take(2048)).read_until(b'\n', &mut line)?;
+    let mut reader=BufReader::new(file);
+    (&mut reader).take(2048).read_until(b'\n', &mut line)?;
+    let mut consumed=line.len() as u64;
     if !line.ends_with(b"\n") {
-        return Ok(None);
+        if line.len()<2048{return Ok(None);}
+        // The old 2 KiB read retried the same corrupt line forever and
+        // blocked every valid run behind it. Skip only a *complete* record.
+        // Bound both allocation and work; an unfinished large record is not
+        // acknowledged and must never be interpreted as a second record.
+        let mut found=false;
+        while consumed<1024*1024 {
+            let buf=reader.fill_buf()?;
+            if buf.is_empty(){return Ok(None);}
+            let take=buf.iter().position(|&b|b==b'\n').map(|n|{found=true;n+1}).unwrap_or(buf.len());
+            reader.consume(take);
+            consumed+=take as u64;
+            if found{break;}
+        }
+        if !found{return Err("Oversized damaged journal entry; preserve the journal for repair".into());}
+        line.clear(); // invalid: advances to the next real record, never uploaded
     }
-    let status = if let Some(body) = payload(f, key, &String::from_utf8_lossy(&line)) {
+    let status = if let Some(body) = std::str::from_utf8(&line).ok().and_then(|text|payload(f,key,text)) {
         match send(&body) {
             Ok(reply) => {
                 let state = reply["state"].as_str().ok_or("Missing receipt")?;
@@ -229,9 +252,44 @@ fn send_next(
     replace(
         dir,
         &format!("{key}.pos"),
-        &(pos + line.len() as u64).to_string(),
+        &(pos + consumed).to_string(),
     )?;
     Ok(Some(status))
+}
+/// Exact count of complete journal entries still waiting for a receipt. A big
+/// backlog reports unknown instead of repeatedly allocating/scanning megabytes.
+#[derive(Default)]
+struct JournalMeter { last:Option<(String,u64,u64,Option<usize>)> }
+impl JournalMeter{
+    fn pending(&mut self,dir:&Path,key:&str)->Result<Option<usize>>{
+        let path=dir.join(format!("{key}.runs"));
+        if !path.try_exists()? {return Ok(Some(0));}
+        if !regular(&path){return Err("Expected regular run journal".into());}
+        let mut file=fs::File::open(&path)?;
+        let size=file.metadata()?.len();
+        let old=offset(dir,key)?;
+        let pos=if old>size{0}else{old};
+        if let Some((k,p,s,n))=&self.last{if k==key&&*p==pos&&*s==size{return Ok(*n);}}
+        let len=size-pos;
+        let count=if len>256*1024 {None} else {
+            file.seek(SeekFrom::Start(pos))?;
+            let mut bytes=Vec::with_capacity(len as usize);
+            file.take(len).read_to_end(&mut bytes)?;
+            Some(bytes.iter().filter(|&&b|b==b'\n').count())
+        };
+        self.last=Some((key.to_owned(),pos,size,count));
+        Ok(count)
+    }
+}
+fn connection_result<T>(r:Result<T>,down:&mut bool,signal:&mut impl FnMut(SyncSignal))->Result<T>{
+    if r.is_ok()&&*down{*down=false;signal(SyncSignal::ConnectionRestored);}
+    if let Err(e)=&r {
+        let s=e.to_string();
+        if !*down && (s.contains("Connection failed")||s.contains("server reply")||s.starts_with("HTTP 5")||s.starts_with("HTTP 408")||s.starts_with("HTTP 429")){
+            *down=true;signal(SyncSignal::ConnectionLost);
+        }
+    }
+    r
 }
 pub fn watch(
     root: &Path,
@@ -239,6 +297,7 @@ pub fn watch(
     stop: &AtomicBool,
     mut log: impl FnMut(String),
     mut update: impl FnMut(&Manifest),
+    mut signal: impl FnMut(SyncSignal),
 ) -> Result<()> {
     let session = Session(installed(root)?);
     let client = Client::builder()
@@ -254,14 +313,17 @@ pub fn watch(
     let mut status_due=Instant::now();
     let mut last_status=String::new();
     let mut status = "READY".to_owned();
+    let mut meter=JournalMeter::default();
+    let mut last_count:Option<Option<usize>>=None;
+    let mut down=false;
     while !stop.load(Ordering::Relaxed) {
         let tick = (|| -> Result<()> {
             if Instant::now() >= refresh {
-                let m: Manifest = request(
+                let m: Manifest = connection_result(request(
                     &client,
                     token,
                     &json!({"action":"manifest","mod":true,"historyBoards":["Normal","Ranked"],"v2":true}),
-                )?;
+                ),&mut down,&mut signal)?;
                 update(&m);
                 let next=m.v2_mod.or(m.fight);
                 if let Some(f) = &next {
@@ -273,6 +335,7 @@ pub fn watch(
                 } else {
                     let _ = fs::remove_file(session.0.join("active.txt"));
                     status = "WAITING".into();
+                    if last_count!=Some(None){signal(SyncSignal::Queue{pending:None});last_count=Some(None);}
                 }
                 card = next;
                 refresh = Instant::now() + Duration::from_secs(15);
@@ -287,6 +350,8 @@ pub fn watch(
             if let Some(f) = &card {
                 let key = hash(&format!("{}:{}", hash(token), f.id));
                 if Instant::now()>=arm_due{session.arm(f, &key)?;arm_due=Instant::now()+Duration::from_secs(15);}
+                let count=meter.pending(&session.0,&key)?;
+                if last_count!=Some(count){signal(SyncSignal::Queue{pending:count});last_count=Some(count);}
                 if let Some(msg) = send_next(&session.0, f, &key, |body| {
                     let index = (
                         key.clone(),
@@ -299,7 +364,9 @@ pub fn watch(
                     {
                         return Ok(json!({"state":"SKIPPED"}));
                     }
-                    let reply: Value = request(&client, token, body)?;
+                    let reply: Value = connection_result(request(&client,token,body),&mut down,&mut signal)?;
+                    if matches!(reply["state"].as_str(),Some("COUNTED"|"PENDING"|"ACCEPTED"))
+                        &&reply["duplicate"]!=true {signal(SyncSignal::ResultSent);}
                     if reply["state"] == "PENDING" {
                         pending.insert(index, score);
                     }
@@ -307,6 +374,8 @@ pub fn watch(
                 })? {
                     log(msg.clone());
                     status = msg;
+                    let count=meter.pending(&session.0,&key)?;
+                    if last_count!=Some(count){signal(SyncSignal::Queue{pending:count});last_count=Some(count);}
                 }
             }
             if status!=last_status||Instant::now()>=status_due{
@@ -425,5 +494,34 @@ mod tests {
         assert_eq!(r.as_deref(), Some("PENDING 990"));
         assert!(send_next(&dir, &f, &key, |_| panic!()).unwrap().is_none());
         remove(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod journal_recovery_tests {
+    use super::*;
+    fn f()->Fight{serde_json::from_value(json!({"id":"m","week":1,"state":"LIVE","cutoff":"2099-01-01","opponents":[],"scenarios":[{"scenarioId":"11","revision":1,"slot":1,"name":"test","score":null,"baseline":false}]})).unwrap()}
+    const RUN:&str="1797000000\t1\t11\t1\t1\tranked\t100\t6\tTest\n";
+    #[test]
+    fn complete_oversize_row_no_longer_blocks_next_run() {
+        let tmp=tempfile::tempdir().unwrap(); let key="test";
+        let path=tmp.path().join("test.runs");
+        fs::write(&path,format!("{}\n{RUN}", "x".repeat(4000))).unwrap();
+        let mut counter=JournalMeter::default();
+        assert_eq!(counter.pending(tmp.path(),key).unwrap(),Some(2));
+        assert_eq!(send_next(tmp.path(),&f(),key,|_|panic!("corrupt row not sent")).unwrap().as_deref(),Some("SKIPPED STALE OR INVALID RUN"));
+        assert_eq!(counter.pending(tmp.path(),key).unwrap(),Some(1));
+        send_next(tmp.path(),&f(),key,|p|{assert_eq!(p["score"],"100");Ok(json!({"state":"COUNTED"}))}).unwrap();
+        assert_eq!(counter.pending(tmp.path(),key).unwrap(),Some(0));
+    }
+    #[test]
+    fn truncated_journal_recovers_and_does_not_consume_partial_line() {
+        let tmp=tempfile::tempdir().unwrap();let key="t";let path=tmp.path().join("t.runs");
+        fs::write(&path,RUN.trim_end()).unwrap();fs::write(tmp.path().join("t.pos"),"10000").unwrap();
+        assert_eq!(send_next(tmp.path(),&f(),key,|_|panic!()).unwrap(),None);
+        assert_eq!(offset(tmp.path(),key).unwrap(),0);
+        fs::write(&path,RUN).unwrap();
+        assert!(send_next(tmp.path(),&f(),key,|_|Ok(json!({"state":"COUNTED"}))).unwrap().is_some());
+        assert_eq!(offset(tmp.path(),key).unwrap(),RUN.len() as u64);
     }
 }

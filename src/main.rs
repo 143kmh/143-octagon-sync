@@ -1,6 +1,8 @@
 //! User-authorized run synchronization. GUI features are opt-in.
 #![cfg_attr(all(windows, feature="gui"), windows_subsystem="windows")]
 mod discovery;
+mod outbox;
+#[cfg(test)] mod watch_regression;
 #[cfg(all(windows,feature="gui"))]
 mod startup;
 #[cfg(feature="gui")]
@@ -94,7 +96,13 @@ fn decode_history(data: Vec<u8>) -> Result<String> {
     Ok(String::from_utf8(data)?)
 }
 
-fn read_run(dir: &Dir, name: &str) -> Result<RunFile> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct FileStamp { size: u64, time: cap_std::time::SystemTime }
+fn stamp(m: &cap_std::fs::Metadata) -> Option<FileStamp> {
+    if !m.is_file() || m.len()>MAX_FILE as u64 {return None;}
+    Some(FileStamp{size:m.len(), time:m.modified().ok()?})
+}
+fn read_raw_run(dir: &Dir, name: &str) -> Result<RunFile> {
     if !valid_name(name) { return Err("Select a direct JSON filename, not a path".into()); }
     let before = dir.symlink_metadata(name)?;
     if !before.is_file() || before.file_type().is_symlink() || before.len() > MAX_FILE as u64 {
@@ -102,15 +110,24 @@ fn read_run(dir: &Dir, name: &str) -> Result<RunFile> {
     }
     // All filesystem operations below use the chosen directory capability.
     // Even a path substitution must stay inside that directory.
-    let file = dir.open(name)?;
-    if !file.metadata()?.is_file() { return Err("Not a regular file".into()); }
+    let mut file = dir.open(name)?;
+    let initial=stamp(&file.metadata()?).ok_or("Not a supported regular file")?;
+    if Some(initial)!=stamp(&before){return Err("History file changed while opening".into());}
     let mut data = Vec::new();
-    file.take((MAX_FILE + 1) as u64).read_to_end(&mut data)?;
+    (&mut file).take((MAX_FILE + 1) as u64).read_to_end(&mut data)?;
+    if data.len() as u64!=initial.size || stamp(&file.metadata()?)!=Some(initial)
+        || stamp(&dir.symlink_metadata(name)?)!=Some(initial) {
+        return Err("History file changed while reading; retrying".into());
+    }
     if data.len() > MAX_FILE { return Err("File too large".into()); }
     let raw = decode_history(data)?;
     if raw.len() > MAX_FILE { return Err("Decoded file too large".into()); }
-    if !valid_json(&raw) { return Err("Expected a UTF-8 JSON object or array".into()); }
     Ok(RunFile { filename: name.to_owned(), raw })
+}
+fn read_run(dir: &Dir, name: &str) -> Result<RunFile> {
+    let file=read_raw_run(dir,name)?;
+    if !valid_json(&file.raw) { return Err("Expected a JSON object or array".into()); }
+    Ok(file)
 }
 
 fn list(dir: &Dir) -> Result<()> {
@@ -272,7 +289,7 @@ fn watch(dirs: &HistoryDirs, match_id: Option<&str>) -> Result<()> {
     let token = token.trim();
     if !valid_token(token) { return Err("Invalid upload token".into()); }
     let stop = std::sync::atomic::AtomicBool::new(false);
-    watch_loop(dirs, match_id, token, &stop, |line| println!("{line}"), |_| {})
+    watch_loop(dirs, match_id, token, &stop, |line| println!("{line}"), |_| {}, |_| {})
 }
 
 fn normal_candidates(folder: Option<&str>) -> Vec<std::path::PathBuf> {
@@ -317,6 +334,9 @@ trait WatchTransport {
 
 // Local file scans and server manifest refreshes deliberately have separate clocks.
 const FILE_POLL:Duration=Duration::from_millis(500);
+// No history to watch (or the server is unavailable): avoid the active scan cadence.
+const IDLE_POLL:Duration=Duration::from_secs(2);
+fn history_poll(idle: bool) -> Duration { if idle { IDLE_POLL } else { FILE_POLL } }
 const MANIFEST_POLL:Duration=Duration::from_secs(15);
 const RATE_BACKOFF:Duration=Duration::from_secs(65);
 struct HttpWatch<'a> {
@@ -350,7 +370,13 @@ impl WatchTransport for HttpWatch<'_> {
         if let Err(e)=&result{
             let msg=e.to_string();
             // Never retry a failing upload twice per second, including on a relay outage.
-            self.next_observe=Instant::now()+if msg.starts_with("HTTP 429"){RATE_BACKOFF}else{Duration::from_secs(3)};
+            // A target-specific refusal must not block another eligible fight.
+            if !target_refusal(&msg) {
+                self.next_observe=Instant::now()+if msg.starts_with("HTTP 429"){RATE_BACKOFF}else{Duration::from_secs(3)};
+                self.cached=None;
+                self.manifest_error=Some("Waiting for current authorized match data".into());
+                self.next_manifest=self.next_manifest.max(self.next_observe);
+            }
         }
         result
     }
@@ -358,133 +384,202 @@ impl WatchTransport for HttpWatch<'_> {
     fn ready_to_observe(&self)->bool {Instant::now()>=self.next_observe}
 }
 
-fn cached_history(cache:&mut std::collections::HashMap<(String,String),(String,String)>,board:&str,name:&str,raw:&str)->Option<String>{
-    let key=(board.to_owned(),name.to_owned());
-    if let Some((original,normalized))=cache.get(&key){
-        if original==raw{return Some(normalized.clone());}
-    }
-    let normalized=normalized_history(raw)?;
-    cache.insert(key,(raw.to_owned(),normalized.clone()));
-    Some(normalized)
+/// Common presentation contract for history and the optional local journal.
+/// A queue count is known only after authorized sources have been sampled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SyncSignal { Queue { pending:Option<usize> }, ResultSent, ConnectionLost, ConnectionRestored }
+
+#[derive(Clone, Hash, Eq, PartialEq, Serialize)]
+enum HistoryTarget {
+    Legacy { fight:String, slot:u8, revision:u32, board:String, name:String },
+    V2 { scenario:String, window:String, board:String, name:String },
 }
-fn wait_for_poll(stop: &std::sync::atomic::AtomicBool) {
-    use std::sync::atomic::Ordering;
+impl HistoryTarget {
+    fn path(&self) -> (&str,&str) {
+        match self {Self::Legacy{board,name,..}|Self::V2{board,name,..}=>(board,name)}
+    }
+    fn body(&self,raw:&str)->serde_json::Value {
+        use serde_json::json;
+        match self {
+            Self::Legacy{fight,slot,revision,board,name}=>json!({"action":"observe","matchId":fight,"slot":slot,"revision":revision,"filename":name,"board":board,"raw":raw}),
+            Self::V2{scenario,board,name,..}=>json!({"action":"v2Observe","scenarioId":scenario,"filename":name,"board":board,"raw":raw})
+        }
+    }
+}
+fn authorized_targets(m:&Manifest)->Result<Vec<HistoryTarget>>{
+    if m.targets.len()>6 || m.v2_targets.len()>40{return Err("Unexpected manifest size".into());}
+    let board_ok=|s:&str|matches!(s,"Normal"|"Ranked");
+    if m.v2_mod.is_some() || !m.v2_targets.is_empty() {
+        return Ok(m.v2_targets.iter().filter(|t|valid_name(&t.filename)&&board_ok(&t.board)
+            && !t.scenario_id.is_empty() && t.scenario_id.len()<=20 && t.scenario_id.bytes().all(|b|b.is_ascii_digit())
+            &&t.window_key.len()==64).map(|t|HistoryTarget::V2{scenario:t.scenario_id.clone(),window:t.window_key.clone(),board:t.board.clone(),name:t.filename.clone()}).collect());
+    }
+    let Some(f)=&m.fight else{return Ok(Vec::new());};
+    if !valid_match(&f.id){return Err("Invalid match from server".into());}
+    Ok(m.targets.iter().filter(|t|valid_name(&t.filename)&&board_ok(&t.board)&&(1..=3).contains(&t.slot)&&t.revision>0)
+        .map(|t|HistoryTarget::Legacy{fight:f.id.clone(),slot:t.slot,revision:t.revision,board:t.board.clone(),name:t.filename.clone()}).collect())
+}
+fn target_refusal(s:&str)->bool{s.starts_with("HTTP 409")||s.starts_with("HTTP 422")}
+struct CachedFile { stamp:FileStamp, verified:Instant, normalized:std::sync::Arc<str> }
+#[derive(Default)]
+struct HistoryCache(std::collections::HashMap<(String,String),CachedFile>);
+impl HistoryCache{
+    fn read(&mut self,dir:&Dir,board:&str,name:&str)->Result<std::sync::Arc<str>> {
+        let key=(board.to_string(),name.to_string());
+        let stamp=stamp(&dir.symlink_metadata(name)?).ok_or("Not a supported regular history")?;
+        if let Some(c)=self.0.get(&key) {
+            // Coarse-mtime filesystems can rewrite at equal size; periodically
+            // read again even if metadata matches. Failed reads are never cached.
+            if c.stamp==stamp&&c.verified.elapsed()<Duration::from_secs(10){return Ok(c.normalized.clone());}
+        }
+        let file=read_raw_run(dir,name)?;
+        let raw=normalized_history(&file.raw).filter(|s|s.len()<=MAX_FILE).ok_or("Unsupported or incomplete Aimbeast history")?;
+        let normalized=std::sync::Arc::<str>::from(raw);
+        self.0.insert(key,CachedFile{stamp,verified:Instant::now(),normalized:normalized.clone()});
+        Ok(normalized)
+    }
+}
+fn wait_for_poll(stop: &AtomicBool, delay: Duration) {
+    if delay == IDLE_POLL {
+        // One sleeping timer while idle. No game I/O and no repaint in this worker.
+        if !stop.load(Ordering::Relaxed) { std::thread::sleep(delay); }
+        return;
+    }
     for _ in 0..2 {
         if stop.load(Ordering::Relaxed) { break; }
-        std::thread::sleep(FILE_POLL/2);
+        std::thread::sleep(delay / 2);
     }
 }
 
 // Shared CLI/GUI worker. All filesystem reads are constrained to the explicit
 // directory capability; the GUI can opt into a second fixed 143 endpoint.
 fn watch_loop(dirs: &HistoryDirs, match_id: Option<&str>, token: &str,
-              stop: &std::sync::atomic::AtomicBool, log: impl FnMut(String), update:impl FnMut(&Manifest)) -> Result<()> {
+              stop: &std::sync::atomic::AtomicBool, log: impl FnMut(String), update:impl FnMut(&Manifest), signal:impl FnMut(SyncSignal)) -> Result<()> {
     let client = Client::builder().https_only(true).redirect(Policy::none()).no_proxy()
         .timeout(Duration::from_secs(15)).build()?;
-    watch_with_transport(dirs, match_id, stop, &mut HttpWatch {
+    let store=outbox::Store::open(token,&dirs.statistics_path,match_id)?;
+    watch_with_outbox(dirs, match_id, stop, &mut HttpWatch {
         client, token, cached:None, manifest_error:None,
         next_manifest:Instant::now(),next_observe:Instant::now(),fresh:false
-    }, log, update, wait_for_poll)
+    }, log, update, signal, wait_for_poll,Some(store))
 }
 
+#[cfg(test)]
 fn watch_with_transport(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::sync::atomic::AtomicBool,
-                        transport: &mut impl WatchTransport, mut log: impl FnMut(String),
-                        mut update: impl FnMut(&Manifest),
+                        transport: &mut impl WatchTransport, log: impl FnMut(String),
+                        update: impl FnMut(&Manifest), signal: impl FnMut(SyncSignal),
                         mut wait: impl FnMut(&std::sync::atomic::AtomicBool)) -> Result<()> {
-    use std::sync::atomic::Ordering;
-    let mut last: std::collections::HashMap<(u8,u32,String,String), String> = Default::default();
-    let mut waiting = std::collections::HashSet::new();
-    let mut current_match:Option<String>=None;
-    let mut last_v2=std::collections::HashMap::<(String,String,String),(String,String)>::new();
-    let mut waiting_v2=std::collections::HashSet::<(String,String,String)>::new();
-    let mut parsed=std::collections::HashMap::<(String,String),(String,String)>::new();
-    let mut manifest_error:Option<String>=None;
+    watch_with_outbox(dirs,match_id,stop,transport,log,update,signal,|stop,_|wait(stop),None)
+}
+fn watch_with_outbox(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::sync::atomic::AtomicBool,
+                        transport: &mut impl WatchTransport, mut log: impl FnMut(String),
+                        mut update: impl FnMut(&Manifest), mut signal: impl FnMut(SyncSignal),
+                        mut wait: impl FnMut(&std::sync::atomic::AtomicBool, Duration), store:Option<outbox::Store>) -> Result<()> {
+    use std::collections::{HashMap,HashSet};
+    use std::sync::Arc;
+    let mut first=HashMap::<HistoryTarget,Arc<str>>::new();
+    let mut old_targets=None;
+    let mut last=HashMap::<HistoryTarget,Arc<str>>::new();
+    let mut rejected=HashMap::<HistoryTarget,(Arc<str>,Instant)>::new();
+    let mut cache=HistoryCache::default();
+    let mut waiting=HashSet::new();
+    let mut manifest_error=None;
+    let mut prev_pending=None;
+    let mut broken=false;
+    let mut cursor=0usize;
     while !stop.load(Ordering::Relaxed) {
-        let body=manifest_request(match_id);
-        match transport.manifest(&body) {
-            Ok(manifest) => {
-                if manifest_error.take().is_some(){log("Manifest connection recovered.".into());}
-                if manifest.targets.len() > 6 { return Err("Unexpected manifest size".into()); }
-                if transport.manifest_is_fresh(){update(&manifest);}
-                if !transport.ready_to_observe(){wait(stop);continue;}
-                if manifest.v2_targets.len()>40 {return Err("Unexpected V2 manifest size".into());}
-                parsed.retain(|(board,name),_|manifest.targets.iter().any(|t|&t.board==board&&&t.filename==name)||manifest.v2_targets.iter().any(|t|&t.board==board&&&t.filename==name));
-                let v2_enabled=manifest.v2_mod.is_some();
-                if v2_enabled {
-                    last_v2.retain(|(id,board,name),_|manifest.v2_targets.iter().any(|t|&t.scenario_id==id&&&t.board==board&&&t.filename==name));
-                    waiting_v2.retain(|(id,board,name)|manifest.v2_targets.iter().any(|t|&t.scenario_id==id&&&t.board==board&&&t.filename==name));
-                    let ranked=manifest.v2_targets.iter().any(|t|t.board=="Ranked").then(||dirs.ranked()).flatten();
-                    for t in &manifest.v2_targets {
-                        if stop.load(Ordering::Relaxed)||!transport.ready_to_observe(){break;}
-                        if !valid_name(&t.filename)||t.scenario_id.is_empty()||t.scenario_id.len()>20||!t.scenario_id.bytes().all(|b|b.is_ascii_digit())||t.window_key.len()!=64{continue;}
-                        let dir=match t.board.as_str(){"Normal"=>&dirs.normal,"Ranked"=>{let Some(dir)=&ranked else{continue;};dir},_=>continue};
-                        let key=(t.scenario_id.clone(),t.board.clone(),t.filename.clone());
-                        let file=match read_run(dir,&t.filename){Ok(f)=>f,Err(_)=>{if waiting_v2.insert(key){log(format!("Waiting for V2 history: {}",t.filename));}continue;}};
-                        let Some(raw)=cached_history(&mut parsed,&t.board,&file.filename,&file.raw) else{continue;};
-                        waiting_v2.remove(&key);
-                        if last_v2.get(&key).is_some_and(|(prev,window)|prev==&raw&&window==&t.window_key){continue;}
-                        if raw.len()>MAX_FILE{continue;}
-                        let body=serde_json::json!({"action":"v2Observe","scenarioId":t.scenario_id,"filename":file.filename,"raw":raw,"board":t.board});
-                        match transport.observe(&body){
-                            Ok(o)=>{log(format!("V2 {}: {} · {} new runs · score {}",t.filename,o.state,o.new_runs,o.score.as_deref().unwrap_or("—")));last_v2.insert(key,(raw,t.window_key.clone()));}
-                            Err(e)=>{if e.to_string().starts_with("HTTP 401"){return Err("Token expired or revoked".into());}log(format!("V2 {}: {e}",t.filename));}
-                        }
-                    }
-                    wait(stop);continue;
-                }
-                let new_id=manifest.fight.as_ref().map(|m|m.id.clone());
-                if current_match!=new_id {last.clear();waiting.clear();current_match=new_id.clone();log(match &new_id {Some(_)=>"Current fight updated".into(),None=>"No active fight; idle".into()});}
-                let Some(active_id)=new_id else {wait(stop);continue;};
-                if !valid_match(&active_id) {return Err("Invalid match from server".into());}
-                last.retain(|(slot,rev,name,board),_| manifest.targets.iter().any(|t|t.slot==*slot&&t.revision==*rev&&t.filename==*name&&t.board==*board));
-                waiting.retain(|(slot,rev,name,board)| manifest.targets.iter().any(|t|t.slot==*slot&&t.revision==*rev&&t.filename==*name&&t.board==*board));
-                let ranked = manifest.targets.iter().any(|t| t.board == "Ranked")
-                    .then(|| dirs.ranked()).flatten();
-                for t in manifest.targets {
-                    if stop.load(Ordering::Relaxed)||!transport.ready_to_observe() { break; }
-                    if !valid_name(&t.filename) || !(1..=3).contains(&t.slot) || t.revision == 0 { continue; }
-                    let dir = match t.board.as_str() {
-                        "Normal" => &dirs.normal,
-                        "Ranked" => { let Some(dir) = &ranked else { continue; }; dir },
-                        _ => continue,
-                    };
-                    let key = (t.slot,t.revision,t.filename.clone(),t.board.clone());
-                    let file = match read_run(dir, &t.filename) {
-                        Ok(f) => f,
-                        Err(_) => { if waiting.insert(key) { log(format!("Waiting for readable history: {}", t.filename)); } continue; }
-                    };
-                    let Some(raw) = cached_history(&mut parsed,&t.board,&file.filename,&file.raw) else {
-                        if waiting.insert(key) { log(format!("Rejected non-Aimbeast history: {}", t.filename)); }
-                        continue;
-                    };
-                    waiting.remove(&key);
-                    if last.get(&key) == Some(&raw) { continue; }
-                    if stop.load(Ordering::Relaxed) { break; }
-                    if raw.len()>MAX_FILE {continue;}
-                    log(format!("Uploading {}/{} ({} bytes)", t.board, t.filename, raw.len()));
-                    let result = transport.observe(&serde_json::json!({
-                        "action":"observe","matchId":active_id,"slot":t.slot,"revision":t.revision,
-                        "filename":file.filename,"raw":raw,"board":t.board
-                    }));
-                    match result {
-                        Ok(o) => {
-                            log(format!("{}: {} · {} new runs · score {}",t.filename,o.state,o.new_runs,o.score.as_deref().unwrap_or("—")));
-                            last.insert(key,raw);
-                        }
-                        Err(e) => {
-                            if e.to_string().starts_with("HTTP 401") { return Err("Token expired or revoked".into()); }
-                            log(format!("{}: {e}",t.filename));
-                        }
+        let m=match transport.manifest(&manifest_request(match_id)) {
+            Ok(m)=>m,Err(e)=>{
+                let msg=e.to_string();
+                if msg.starts_with("HTTP 401"){return Err("Token expired or revoked".into());}
+                if manifest_error.as_ref()!=Some(&msg){log(format!("Manifest unavailable: {msg}"));manifest_error=Some(msg);}
+                if !broken{signal(SyncSignal::ConnectionLost);broken=true;}
+                if prev_pending.take().is_some(){signal(SyncSignal::Queue{pending:None});}
+                wait(stop,history_poll(true));continue;
+            }
+        };
+        let fresh=transport.manifest_is_fresh();
+        if fresh{update(&m);}
+        if manifest_error.take().is_some(){log("Manifest connection recovered.".into());}
+        let targets=authorized_targets(&m)?;
+        if old_targets.as_ref()!=Some(&targets) {
+            first.retain(|t,_|targets.contains(t));
+            if let Some(store)=&store {
+                store.retain(&targets)?;
+                for t in &targets {
+                    if !first.contains_key(t) {
+                        if let Some(raw)=store.load(t)? {first.insert(t.clone(),raw.into());}
                     }
                 }
             }
-            Err(e) => {
-                if e.to_string().starts_with("HTTP 401") { return Err("Token expired or revoked".into()); }
-                let message=format!("Manifest unavailable: {e}");
-                if manifest_error.as_deref()!=Some(message.as_str()){log(message.clone());manifest_error=Some(message);}
+            old_targets=Some(targets.clone());
+        }
+        last.retain(|t,_|targets.contains(t));
+        waiting.retain(|t|targets.contains(t));
+        rejected.retain(|t,_|targets.contains(t));
+        cache.0.retain(|(b,n),_|targets.iter().any(|t|t.path()==(b.as_str(),n.as_str())));
+        let ranked=targets.iter().any(|t|t.path().0=="Ranked").then(||dirs.ranked()).flatten();
+        let mut queue=Vec::new();
+        for target in &targets{
+            let (board,name)=target.path();
+            // Always finish the oldest unacknowledged observation before
+            // sampling its cumulative successor. A lost baseline receipt
+            // must never silently turn a later scored run into a baseline.
+            if let Some(raw)=first.get(target){queue.push((target.clone(),raw.clone()));continue;}
+            let dir=if board=="Normal"{Some(&dirs.normal)}else{ranked.as_ref()};
+            let raw=dir.ok_or_else(||->Box<dyn Error>{"Ranked history folder not present".into()}).and_then(|d|cache.read(d,board,name));
+            let raw=match raw {Ok(v)=>v,Err(_)=>{
+                if waiting.insert(target.clone()){log(format!("Waiting for readable Aimbeast history: {board}/{name}"));}
+                continue;
+            }};
+            waiting.remove(target);
+            if last.get(target)!=Some(&raw){
+                if rejected.get(target).is_some_and(|(p,at)|p==&raw&&at.elapsed()<Duration::from_secs(60)){continue;}
+                if let Some(store)=&store{store.save(target,&raw)?;}
+                first.insert(target.clone(),raw.clone());
+                queue.push((target.clone(),raw));
             }
         }
-        wait(stop);
+        let mut pending=queue.len();
+        if prev_pending!=Some(pending){signal(SyncSignal::Queue{pending:Some(pending)});prev_pending=Some(pending);}
+        let mut network_err=false;
+        let count=targets.len();
+        if count>0&&cursor!=0 {
+            // Advance by the original target list, not by the shrinking
+            // queue length, so a consistently failing target cannot starve peers.
+            queue.sort_by_key(|(t,_)|(targets.iter().position(|x|x==t).unwrap()+count-(cursor%count))%count);
+        }
+        for (target,raw) in queue {
+            if stop.load(Ordering::Relaxed)||!transport.ready_to_observe(){break;}
+            if rejected.get(&target).is_some_and(|(p,at)|p==&raw&&at.elapsed()<Duration::from_secs(60)){continue;}
+            let (board,name)=target.path();
+            match transport.observe(&target.body(&raw)){
+                Ok(o)=>{
+                    if broken{signal(SyncSignal::ConnectionRestored);broken=false;}
+                    if o.new_runs>0&&matches!(o.state.as_str(),"COUNTED"|"OBSERVED"){signal(SyncSignal::ResultSent);}
+                    log(format!("{board}/{name}: {} · {} new runs · score {}",o.state,o.new_runs,o.score.as_deref().unwrap_or("—")));
+                    if let Some(store)=&store{store.ack(&target)?;}
+                    first.remove(&target);rejected.remove(&target);last.insert(target,raw);pending-=1;
+                }
+                Err(e)=>{
+                    let msg=e.to_string();
+                    if msg.starts_with("HTTP 401"){return Err("Token expired or revoked".into());}
+                    cursor=(targets.iter().position(|t|t==&target).unwrap()+1)%count;
+                    if target_refusal(&msg){
+                        log(format!("{board}/{name}: {msg}. Check match eligibility or submit for review."));
+                        if let Some(store)=&store{store.ack(&target)?;}
+                        first.remove(&target);
+                        rejected.insert(target,(raw,Instant::now()));pending-=1;
+                    }else{
+                        if !broken {log(format!("{board}/{name}: {msg}; will retry."));signal(SyncSignal::ConnectionLost);broken=true;}
+                        network_err=true;break;
+                    }
+                }
+            }
+        }
+        if broken&&!network_err&&pending==0&&fresh{signal(SyncSignal::ConnectionRestored);broken=false;}
+        if prev_pending!=Some(pending){signal(SyncSignal::Queue{pending:Some(pending)});prev_pending=Some(pending);}
+        wait(stop,history_poll(count==0||network_err));
     }
     Ok(())
 }
@@ -535,10 +630,21 @@ mod updater;
 #[cfg(feature="gui")]
 mod gui;
 
+#[cfg(any(feature="gui", test))]
+fn gui_launch_mode(args: &[std::ffi::OsString]) -> Option<bool> {
+    match args {
+        [] => Some(false),
+        [flag] if flag == "--background" => Some(true),
+        _ => None,
+    }
+}
+
 fn main() {
     #[cfg(feature="gui")]
-    if env::args_os().len() == 1 {
-        if let Err(e) = gui::launch() { eprintln!("GUI: {e}"); std::process::exit(1); }
+    if let Some(background) = gui_launch_mode(&env::args_os().skip(1).collect::<Vec<_>>()) {
+        #[cfg(windows)]
+        if !background { startup::migrate_legacy(); }
+        if let Err(e) = gui::launch(background) { eprintln!("GUI: {e}"); std::process::exit(1); }
         return;
     }
     if let Err(e) = run() { eprintln!("Error: {e}"); std::process::exit(1); }
@@ -547,6 +653,40 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn background_switch_never_intercepts_cli_commands() {
+        assert_eq!(gui_launch_mode(&[]),Some(false));
+        assert_eq!(gui_launch_mode(&["--background".into()]),Some(true));
+        assert_eq!(gui_launch_mode(&["locate".into()]),None);
+        assert_eq!(gui_launch_mode(&["--background".into(),"x".into()]),None);
+    }
+    #[test]
+    fn watcher_slows_only_when_idle() {
+        assert_eq!(history_poll(false),Duration::from_millis(500));
+        assert_eq!(history_poll(true),Duration::from_secs(2));
+    }
+    #[test]
+    fn empty_manifest_uses_idle_cadence_without_uploads() {
+        struct Empty;
+        impl WatchTransport for Empty {
+            fn manifest(&mut self,_:&serde_json::Value)->Result<Manifest>{
+                Ok(serde_json::from_value(serde_json::json!({"profile":{"nickname":"fixture","elo":null,
+                    "division":null,"status":"ACTIVE"},"match":null,"targets":[]}))?)
+            }
+            fn observe(&mut self,_:&serde_json::Value)->Result<Observation>{panic!("empty manifest must not upload")}
+        }
+        let tmp=tempfile::tempdir().unwrap();
+        let path=tmp.path().join("Aimbeast/Trainer/Statistics/Normal");
+        std::fs::create_dir_all(&path).unwrap();
+        let dirs=HistoryDirs::open(&path).unwrap();
+        let stop=AtomicBool::new(false);
+        let mut periods=vec![];
+        watch_with_outbox(&dirs,None,&stop,&mut Empty,|_|{},|_|{},|_|{},|flag,period|{
+            periods.push(period);
+            if periods.len()==4 {flag.store(true,Ordering::Relaxed);}
+        },None).unwrap();
+        assert_eq!(periods,vec![IDLE_POLL;4]);
+    }
     #[test]
     fn manifest_accepts_null_category() {
         let manifest:Manifest=serde_json::from_value(serde_json::json!({
@@ -664,7 +804,7 @@ mod tests {
         let mut log=Vec::new();
         let mut n=0;
         let stop=AtomicBool::new(false);
-        watch_with_transport(&dirs,Some("qa-match"),&stop,&mut mock,|s| log.push(s),|_|{},
+        watch_with_transport(&dirs,Some("qa-match"),&stop,&mut mock,|s| log.push(s),|_|{},|_|{},
             |control|{
                 n+=1;
                 if n==1 {

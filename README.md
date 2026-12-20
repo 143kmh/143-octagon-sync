@@ -31,14 +31,19 @@ Forget** if you saved your token in Credential Manager, or revoke it in
 
 1. In 143 Octagon, open **My Fight → Local results → 143 Octagon Sync** and
    generate a personal token. In the app, paste it and choose **Connect**.
-   Remembering it in the OS credential vault is optional.
+   After a successful connection, Sync saves the token to the OS credential
+   vault by default. Uncheck that option for a session-only token. If the vault
+   is unavailable, Sync still works for this session and never saves the token
+   to a plain-text settings file.
 2. The app looks for Aimbeast in standard Steam locations and registered Steam
    libraries. If nothing is found, choose **Choose Steam or Aimbeast folder…**
    and select your Steam install, Steam library, Aimbeast install or the
    **Trainer/Statistics/Normal** directory. If there are multiple installations,
    pick the one you actually use. The resolved Normal folder is displayed.
-3. Read the consent text, allow synchronization and choose **Start Sync**.
-   Leave it running while you play. The first successful snapshot establishes
+3. Approve automatic history sync for the selected folder once. With the same
+   saved token, folder and connection settings, it resumes on future launches.
+   To keep manual control, disable automatic sync in Settings; experimental
+   Play Offline still requires manual activation. The first successful snapshot establishes
    a baseline; start before playing the attempts that you want to count. When
    you stop, no new upload begins; a request already in flight may finish.
 4. Check the result on **My Fight**. Uploading does not guarantee acceptance.
@@ -54,17 +59,22 @@ a run; a local log alone does not prove the Ranked board or variant.
 
 The tray has Open, Stop and Quit on supported Windows/Linux desktops. Closing
 the window exits. Startup is optional on Windows. No background service is installed.
-Folder and upload consent are not retained. Disconnect/forget removes the saved
-local credential; revoke it on the site to invalidate it everywhere. Linux GUI
+Normal/Ranked folder authorization is remembered only when automatic sync is
+enabled for that credential, folder and route. Disconnect/forget clears it and
+removes the saved credential; revoke the token on the site to invalidate it
+everywhere. Linux GUI
 folder picking needs a working desktop file-picker portal; the CLI does not.
 
 ## Optional desktop settings in 0.2.0
 
-- **Start with Windows** opens the client at sign-in for your account. It is off by
-  default. A saved token can reconnect your profile. Select a source and confirm
-  upload consent each session. Disable startup before moving or deleting a portable
-  copy. Setup uninstall removes the Sync Run value. If migrating from Lite, disable
-  its own startup checkbox before deleting Lite.
+- **Start minimized with Windows** is off by default, and only applies to your
+  Windows account. Once enabled, Sync starts quietly at sign-in. If you have
+  approved automatic sync and your saved token and folder still match, no button
+  is needed. Open from the tray or taskbar to inspect or stop it; starting
+  another copy for the same local desktop profile does not launch a second
+  watcher or overwrite the stored settings. Disable startup
+  before moving or deleting a portable copy. Setup uninstall removes the Sync Run
+  value. If migrating from Lite, disable its startup checkbox before deleting it.
 - **Try sync.143aim.club first** is an opt-in route for players who cannot reach
   the main site. Enable only once the organizer has announced the relay is live.
   The same token, profile and submission requests can go to either 143 host for
@@ -88,6 +98,17 @@ folder picking needs a working desktop file-picker portal; the CLI does not.
   unprocessed journals prevent automatic removal. The Windows uninstaller
   leaves the separate game directory alone.
 
+## Changes in 0.2.3
+
+- A compact Russian/English dashboard separates account verification, game
+  folder selection, active sync, pending histories and the last server receipt.
+  Open secondary settings or diagnostics only when needed.
+- A temporary network failure no longer replaces the first unacknowledged
+  history with a newer snapshot. Sync retries the original history only while it
+  still matches the current server-authorized target.
+- A stale or unprocessable scenario no longer blocks healthy scenarios in the
+  same manifest. See [CHANGELOG.md](CHANGELOG.md) for the full list.
+
 ## Changes in 0.2.2
 
 - Display all accepted active Rapid, Blitz (3h/12h) and Championship fights alongside Regular, with opponents, scenarios, server-confirmed scores and deadlines.
@@ -110,9 +131,9 @@ API; missing digests fail closed. No Octagon token is sent to GitHub.
 Windows opens the verified per-user Setup (including for portable users);
 finish Setup normally. Linux replaces the current writable executable atomically
 and closes the app; open it again. If the executable is not writable, update
-manually from Releases. The OS credential vault is not modified. Folder consent
-and session-only tokens still need to be entered again on restart. The first
-update from v0.1.0 must be installed manually. Release assets are not
+manually from Releases. The OS credential vault is not modified. Session-only
+tokens still need to be entered again on restart. The first update from v0.1.0
+must be installed manually. Release assets are not
 independently signed; SHA-256 verification is not a code signature.
 
 ## Command line
@@ -177,6 +198,18 @@ constitute a code signature or an independent security audit.
   upload private or unrelated JSON. The token is not written to application
   files, process arguments or the terminal. Optional persistence uses Windows
   Credential Manager or Linux Secret Service.
+- Until the server acknowledges or rejects a history, the worker can keep one
+  normalized, pending snapshot per current target in the user's state directory.
+  No token, Steam ID or absolute game path is written into pending files or
+  their names. Reopening Sync with the same token and installation still
+  requires upload consent; a replaced token never loads the previous scope.
+  Old scopes can survive token rotation or uninstall. With every Sync process
+  stopped, you can delete the automatic history queue at
+  `%LOCALAPPDATA%\143-octagon-sync\history-queue` on Windows or
+  `$XDG_STATE_HOME/143-octagon-sync/history-queue` (default
+  `~/.local/state/143-octagon-sync/history-queue`) on Linux. This discards
+  only pending retries, not Steam/Aimbeast game files. A missing server
+  receipt does not establish when a run was eligible.
 - Server-side authentication, match eligibility, deadlines, scoring, review
   and deduplication remain authoritative.
 

@@ -49,18 +49,36 @@ fn choose(r:Release,current:&str,name:&str)->super::Result<Option<Available>>{
 }
 fn check()->super::Result<Option<Available>>{
     let Some(name)=asset_name() else{return Ok(None);};
-    let response=client()?.get(API).header("Accept","application/vnd.github+json").send()?;
+    let response=client()?.get(API).header("Accept","application/vnd.github+json").send().map_err(reqwest::Error::without_url)?;
     if response.status()==reqwest::StatusCode::NOT_FOUND{return Ok(None);}
-    let mut bytes=Vec::new();response.error_for_status()?.take(1024*1024+1).read_to_end(&mut bytes)?;
+    let mut bytes=Vec::new();response.error_for_status().map_err(reqwest::Error::without_url)?.take(1024*1024+1).read_to_end(&mut bytes)?;
     if bytes.len()>1024*1024{return Err("Release metadata too large".into());}
     choose(serde_json::from_slice(&bytes)?,env!("CARGO_PKG_VERSION"),name)
 }
+fn copy_verified(source: impl Read, file: &mut impl Write, size: u64, digest: &str) -> super::Result<()> {
+    let mut reader=source.take(size+1);
+    let mut hash=Sha256::new(); let mut count=0u64; let mut buf=[0u8;65536];
+    loop {
+        let n=reader.read(&mut buf)?;
+        if n==0 {break;}
+        count+=n as u64;
+        if count>size {return Err("Update exceeds expected size".into());}
+        hash.update(&buf[..n]); file.write_all(&buf[..n])?;
+    }
+    if count!=size||format!("{:x}",hash.finalize())!=digest {return Err("Update SHA-256 or size mismatch".into());}
+    Ok(())
+}
 fn download(a:&Available,file:&mut std::fs::File)->super::Result<()>{
-    let mut response=client()?.get(&a.url).send()?.error_for_status()?.take(a.size+1);
-    let mut hash=Sha256::new();let mut count=0u64;let mut buf=[0u8;65536];
-    loop{let n=response.read(&mut buf)?;if n==0{break;}count+=n as u64;if count>a.size{return Err("Update exceeds expected size".into());}hash.update(&buf[..n]);file.write_all(&buf[..n])?;}
-    if count!=a.size||format!("{:x}",hash.finalize())!=a.digest{return Err("Update SHA-256 or size mismatch".into());}
+    // reqwest's URL can contain a signed asset query; never expose it in the UI.
+    let response=client()?.get(&a.url).send().map_err(reqwest::Error::without_url)?
+        .error_for_status().map_err(reqwest::Error::without_url)?;
+    copy_verified(response,file,a.size,&a.digest)?;
     file.sync_all()?;Ok(())
+}
+#[cfg(target_os="linux")]
+fn updated_mode(previous:u32)->u32 {
+    // Respect private installations; do not inherit special privilege bits.
+    previous & 0o777
 }
 fn install(a:&Available)->super::Result<()>{
     #[cfg(windows)]{
@@ -79,7 +97,7 @@ fn install(a:&Available)->super::Result<()>{
         let parent=path.parent().ok_or("No executable directory")?;
         let mut tmp=tempfile::NamedTempFile::new_in(parent)?;
         download(a,tmp.as_file_mut())?;
-        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(updated_mode(std::fs::metadata(&path)?.permissions().mode())))?;
         tmp.as_file().sync_all()?;
         tmp.persist(&path)?;
         return Ok(());
@@ -120,12 +138,31 @@ impl Updates{
         });
         self.close
     }
+    pub fn should_close(&self)->bool{self.close}
     pub fn busy(&self)->bool{self.installing||self.close}
 }
 #[cfg(test)]
 mod tests{
     use super::*;
     fn release(tag:&str,digest:Option<&str>)->Release{Release{tag_name:tag.into(),draft:false,prerelease:false,assets:vec![Asset{name:"test".into(),browser_download_url:format!("{REPO}/download/{tag}/test"),size:3,digest:digest.map(str::to_owned)}]}}
+    #[test]
+    fn stream_accepts_complete_asset_and_refuses_partial_delivery() {
+        let data=b"local update fixture";
+        let digest=format!("{:x}",Sha256::digest(data));
+        let mut written=Vec::new();
+        copy_verified(&data[..],&mut written,data.len() as u64,&digest).unwrap();
+        assert_eq!(written,data);
+        assert!(copy_verified(&data[..3],&mut Vec::new(),data.len() as u64,&digest).is_err());
+        assert!(copy_verified(&data[..],&mut Vec::new(),3,&digest).is_err());
+        assert!(copy_verified(&data[..],&mut Vec::new(),data.len() as u64,&"0".repeat(64)).is_err());
+    }
+    #[cfg(target_os="linux")]
+    #[test]
+    fn update_keeps_the_installation_access_mode() {
+        for (input,expected) in [(0o100700,0o700),(0o100750,0o750),(0o100755,0o755),(0o104755,0o755)] {
+            assert_eq!(updated_mode(input),expected);
+        }
+    }
     #[test]
     fn only_new_stable_and_verified(){
         let digest=format!("sha256:{}","a".repeat(64));
