@@ -678,7 +678,8 @@ mod tests {
         let tmp=tempfile::tempdir().unwrap();
         let path=tmp.path().join("Aimbeast/Trainer/Statistics/Normal");
         std::fs::create_dir_all(&path).unwrap();
-        let dirs=HistoryDirs::open(&path).unwrap();
+        let canonical=discovery::canonical_normal(&path).expect("fixture Normal directory");
+        let dirs=HistoryDirs::open(&canonical).unwrap();
         let stop=AtomicBool::new(false);
         let mut periods=vec![];
         watch_with_outbox(&dirs,None,&stop,&mut Empty,|_|{},|_|{},|_|{},|flag,period|{
