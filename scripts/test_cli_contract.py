@@ -38,7 +38,9 @@ class CliContract(unittest.TestCase):
             '"libraryfolders" { "1" { "path" ' + json.dumps(str(second), ensure_ascii=False) + ' } }',
             encoding="utf-8")
         paths = self.cli("locate", self.steam).splitlines()
-        self.assertEqual({Path(p).resolve() for p in paths}, {self.normal.resolve(),found.resolve()})
+        self.assertEqual(len(paths), 2)
+        for expected in (self.normal, found):
+            self.assertEqual(sum(Path(p).samefile(expected) for p in paths), 1)
         msg = self.cli("watch", self.steam, ok=False)
         self.assertIn("Multiple",msg)
         self.assertNotIn("Paste your Octagon upload token",msg)
