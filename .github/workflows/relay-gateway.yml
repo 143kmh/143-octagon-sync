@@ -1,0 +1,47 @@
+name: Build Octagon OHTTP gateway
+on:
+  push:
+    branches: ["release/**"]
+    paths:
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "src/bin/relay_gateway.rs"
+      - "src/relay_wire.rs"
+      - ".github/workflows/relay-gateway.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  relay-gateway-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.1 --profile minimal --target x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build, exercise, and stage static Linux gateway
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          triple=x86_64-unknown-linux-musl
+          cargo +1.100.1 test --locked --target "$triple" --features relay-server --bin octagon-sync-relay-gateway
+          cargo +1.100.1 build --locked --release --target "$triple" --features relay-server --bin octagon-sync-relay-gateway
+          mkdir -p dist/relay-gateway
+          install -m 0755 "target/$triple/release/octagon-sync-relay-gateway" dist/relay-gateway/
+          cd dist/relay-gateway
+          file octagon-sync-relay-gateway
+          readelf -lW octagon-sync-relay-gateway > /tmp/octagon-gateway-elf
+          if grep -q INTERP /tmp/octagon-gateway-elf; then
+            echo "Unexpected dynamic loader dependency" >&2; exit 1
+          fi
+          printf '%s\n' "$GITHUB_SHA" > SOURCE_COMMIT
+          sha256sum octagon-sync-relay-gateway > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: octagon-ohttp-gateway-linux-x64
+          path: dist/relay-gateway/
+          if-no-files-found: error
