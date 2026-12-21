@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.4
+
+- Added an opt-in encrypted RU fallback without changing the primary route.
+- Retired the old alternate hostname.
+
 ## 0.2.3 (unreleased)
 
 ### Desktop experience

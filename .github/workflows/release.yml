@@ -55,6 +55,9 @@ jobs:
           - os: windows-2022
             asset: octagon-sync-windows-x64.zip
     runs-on: ${{ matrix.os }}
+    env:
+      OCTAGON_RELAY_PUBLIC_CONFIG_HEX: ${{ vars.OCTAGON_RELAY_PUBLIC_CONFIG_HEX }}
+      OCTAGON_ENFORCE_RELAY_KEY: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,6 +68,7 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxinerama-dev
       - run: cargo +1.100.1 test --locked
+      - run: cargo +1.100.1 test --locked --features relay-server --bin octagon-sync-relay-gateway
       - run: cargo +1.100.1 test --locked --features gui
       - run: cargo +1.100.1 build --locked --release --features gui
       - run: python scripts/test_discovery.py

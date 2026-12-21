@@ -1,10 +1,11 @@
 [package]
 name = "octagon-sync"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 license = "MIT"
 description = "Explicit local run evidence uploader for 143 Octagon"
 publish = false
+default-run = "octagon-sync"
 
 [dependencies]
 cap-std = "3"
@@ -14,10 +15,23 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
+ohttp = { version = "=0.8.0", default-features = false, optional = true }
+bhttp = { version = "=0.8.0", default-features = false, optional = true }
+hex = { version = "0.4", optional = true }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"], optional = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"], optional = true }
+getrandom = { version = "0.3", optional = true }
+zeroize = { version = "1", optional = true }
+
+[[bin]]
+name = "octagon-sync-relay-gateway"
+path = "src/bin/relay_gateway.rs"
+required-features = ["relay-server"]
 
 [features]
 default = []
-gui = ["dep:eframe", "dep:rfd", "dep:keyring", "dep:image", "dep:base64", "dep:tray-icon", "dep:ksni"]
+relay-server = ["dep:ohttp", "ohttp/server", "ohttp/rust-hpke", "dep:bhttp", "dep:hex", "dep:axum", "dep:tokio", "dep:getrandom", "dep:zeroize"]
+gui = ["dep:ohttp", "ohttp/client", "ohttp/rust-hpke", "dep:bhttp", "dep:hex", "dep:eframe", "dep:rfd", "dep:keyring", "dep:image", "dep:base64", "dep:tray-icon", "dep:ksni"]
 
 [dependencies.eframe]
 version = "0.31"
@@ -56,3 +70,6 @@ default-features = false
 version = "0.3"
 optional = true
 features = ["blocking"]
+
+[dev-dependencies]
+ohttp = { version = "=0.8.0", default-features = false, features = ["client", "server", "rust-hpke"] }

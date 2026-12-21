@@ -36,7 +36,10 @@ impl Default for Preferences {
 
 fn binding(token: &str, source: &Path, relay: bool) -> String {
     let mut h = Sha256::new();
-    h.update(b"143-octagon-sync/normal-consent/v1\0");
+    // Preserve old direct-only grants; old plaintext-relay approval
+    // never authorizes automatic HTTPS through the new encrypted route.
+    if relay { h.update(b"143-octagon-sync/normal-consent/ru-ohttp-v1\0"); }
+    else { h.update(b"143-octagon-sync/normal-consent/v1\0"); }
     h.update(token.as_bytes());
     let path = source.as_os_str().as_encoded_bytes();
     h.update((path.len() as u64).to_le_bytes());

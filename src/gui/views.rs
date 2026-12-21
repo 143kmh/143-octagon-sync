@@ -607,12 +607,15 @@ impl App {
             }
         }
         ui.add_enabled_ui(idle,|ui|{
-            let relay=self.t("Сначала использовать sync.143aim.club","Try sync.143aim.club first");
+            let relay=self.t("Запасной RU-маршрут при сбое основного","Use protected RU fallback if the main server fails");
             let mut value = self.relay;
-            if ui.checkbox(&mut value,relay).changed(){
+            if ui.add_enabled(super::super::relay_client::configured(), egui::Checkbox::new(&mut value,relay)).changed(){
                 self.change_relay(value);
             }
-            paint::muted(ui,self.t("Альтернативный адрес для доступа без VPN. На него будут отправляться токен и результаты.","Alternative route for access without VPN. Your token and results are sent to this 143 endpoint."));
+            if super::super::RU_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+                ui.label(self.t("Подключено через защищённый RU-маршрут","Connected through protected RU fallback"));
+            }
+            paint::muted(ui,self.t("При сбое основной связи токен и результаты шифруются для сервера 143 до отправки на зеркало.","If the main route fails, your token and results are encrypted for the 143 server before reaching the mirror."));
             #[cfg(windows)] if ui.checkbox(&mut self.offline,"UE4SS · Play Offline").changed(){self.cancel_resume(false);self.consent=false;self.remove_confirm=false;self.pending=None;}
             let forget=if self.token.is_some(){self.t("Отключить аккаунт и удалить токен","Disconnect and forget token")}else{self.t("Удалить сохранённый токен","Forget saved token")};
             if ui.button(forget).clicked(){self.forget();}

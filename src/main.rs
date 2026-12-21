@@ -8,10 +8,11 @@ mod startup;
 #[cfg(feature="gui")]
 mod offline;
 use std::sync::atomic::{AtomicBool,Ordering};
-const RELAY:&str="https://sync.143aim.club/api/octagon/desktop";
-static USE_RELAY:AtomicBool=AtomicBool::new(false);
-static PRIMARY_FIRST:AtomicBool=AtomicBool::new(false);
-fn can_retry(code:u16)->bool{matches!(code,403|408|500..=599)}
+#[cfg(feature="gui")] mod relay_client;
+#[cfg(feature="gui")] mod relay_wire;
+#[cfg(feature="gui")] static USE_RELAY:AtomicBool=AtomicBool::new(false);
+#[cfg(feature="gui")] static RU_ACTIVE:AtomicBool=AtomicBool::new(false);
+#[cfg(any(feature="gui", test))] fn can_retry(code:u16)->bool{matches!(code,403|408|500..=599)}
 
 use cap_std::{ambient_authority, fs::Dir};
 use reqwest::{blocking::Client, redirect::Policy};
@@ -205,36 +206,71 @@ struct Target { slot: u8, revision: u32, filename: String, board: String }
 #[serde(rename_all = "camelCase")]
 struct Observation { state: String, new_runs: u32, score: Option<String> }
 
-fn request<T: serde::de::DeserializeOwned>(
-    client: &Client, token: &str, body: &serde_json::Value
-) -> Result<T> {
-    let relay = USE_RELAY.load(Ordering::Relaxed);
-    let mut urls = [ENDPOINT, RELAY];
-    if relay && !PRIMARY_FIRST.load(Ordering::Relaxed) { urls.swap(0,1); }
-    for (i,url) in urls.into_iter().enumerate() {
-        let retry=relay && i==0;
-        let response=client.post(url).bearer_auth(token).json(body).send();
-        let r=match response {
-            Ok(r)=>r, Err(_) if retry=>continue, Err(_)=>return Err("Connection failed".into())
-        };
-        let status=r.status();
-        if retry && can_retry(status.as_u16()){continue}
-        if !status.is_success(){return Err(format!("HTTP {status}").into());}
-        let mut bytes=Vec::new();
-        if r.take(131073).read_to_end(&mut bytes).is_err() || bytes.len()>131072{
-            if retry {continue}
-            return Err("Incomplete or oversized server reply".into())
-        }
-        match serde_json::from_slice(&bytes){
-            Ok(value)=>{
-                if relay {PRIMARY_FIRST.store(url==ENDPOINT,Ordering::Relaxed);}
-                return Ok(value)
-            }
-            Err(_) if retry=>continue,
-            Err(_)=>return Err("Invalid server reply".into())
+#[derive(Debug)]
+enum PrimaryError {
+    Refused(u16),
+    #[cfg(feature="gui")] Retryable(u16),
+    Connection,
+    Reply,
+}
+impl std::fmt::Display for PrimaryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(s) => write!(f, "HTTP {s}"),
+            #[cfg(feature="gui")] Self::Retryable(s) => write!(f, "HTTP {s}"),
+            Self::Connection => write!(f, "Connection failed"),
+            Self::Reply => write!(f, "Invalid, incomplete or oversized server reply"),
         }
     }
-    Err("Connection failed".into())
+}
+impl Error for PrimaryError {}
+fn primary_request<T: serde::de::DeserializeOwned>(client: &Client, token: &str,
+    body: &serde_json::Value) -> std::result::Result<T, PrimaryError>
+{
+    let res = client.post(ENDPOINT).bearer_auth(token).json(body).send().map_err(|_| PrimaryError::Connection)?;
+    let status = res.status().as_u16();
+    if (200..300).contains(&status) {
+        let mut bytes = Vec::new();
+        if res.take(131073).read_to_end(&mut bytes).is_err() || bytes.len() > 131072 { return Err(PrimaryError::Reply); }
+        return serde_json::from_slice(&bytes).map_err(|_| PrimaryError::Reply);
+    }
+    #[cfg(feature="gui")] {
+        let api_json = res.headers().get(reqwest::header::CONTENT_TYPE).and_then(|s| s.to_str().ok())
+            .is_some_and(|s| s.starts_with("application/json"));
+        if can_retry(status) && (status != 403 || !api_json) { return Err(PrimaryError::Retryable(status)); }
+    }
+    Err(PrimaryError::Refused(status))
+}
+#[cfg(feature="gui")]
+static RETRY_PRIMARY_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+#[cfg(feature="gui")]
+fn reset_route() {
+    RU_ACTIVE.store(false, Ordering::Relaxed);
+    if let Ok(mut next) = RETRY_PRIMARY_AT.lock() { *next = None; }
+}
+fn request<T: serde::de::DeserializeOwned>(client: &Client, token: &str, body: &serde_json::Value) -> Result<T> {
+    #[cfg(feature="gui")]
+    if USE_RELAY.load(Ordering::Relaxed) && relay_client::configured() {
+        let now = Instant::now();
+        let relay_first = RETRY_PRIMARY_AT.lock().ok().and_then(|next| *next).is_some_and(|when| now < when);
+        if !relay_first {
+            match primary_request(client, token, body) {
+                Ok(v) => { reset_route(); return Ok(v) }
+                Err(PrimaryError::Refused(status)) => { reset_route(); return Err(PrimaryError::Refused(status).into()) }
+                Err(PrimaryError::Retryable(_) | PrimaryError::Connection | PrimaryError::Reply) => {}
+            }
+        }
+        let (status, bytes) = relay_client::fallback(client, token, body)?;
+        RU_ACTIVE.store(true, Ordering::Relaxed);
+        if !relay_first {
+            if let Ok(mut next) = RETRY_PRIMARY_AT.lock() {
+                *next = Some(Instant::now() + Duration::from_secs(60));
+            }
+        }
+        if !(200..300).contains(&status) { return Err(format!("HTTP {status}").into()); }
+        return serde_json::from_slice(&bytes).map_err(|_| "Invalid app reply via RU fallback".into());
+    }
+    primary_request(client, token, body).map_err(Into::into)
 }
 
 // Allow only the selected installation and one literal sibling, not arbitrary
