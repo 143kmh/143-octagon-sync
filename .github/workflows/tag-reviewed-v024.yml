@@ -1,0 +1,48 @@
+name: Create reviewed Octagon Sync v0.2.4 tag
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency:
+  group: octagon-sync-reviewed-tag-v0.2.4
+  cancel-in-progress: false
+jobs:
+  tag:
+    if: github.repository == '143kmh/143-octagon-sync' && github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify reviewed main commit and create only the version tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REVIEWED_COMMIT: dabf91bdf580ec97f10887f300100b1b8d32e5f6
+          RELEASE_TAG: v0.2.4
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$REVIEWED_COMMIT" origin/main
+          git show "$REVIEWED_COMMIT:Cargo.toml" | python3 -c '
+          import sys, tomllib
+          if "v" + tomllib.loads(sys.stdin.read())["package"]["version"] != sys.argv[1]:
+              raise SystemExit("Cargo package version does not match the tag")
+          ' "$RELEASE_TAG"
+          # A draft for the tag can exist even when no tag has been created.
+          existing_releases="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .id")"
+          [[ -z "$existing_releases" ]] || { echo 'Release or draft already exists; refusing to change anything'; exit 1; }
+          existing_tag="$(git ls-remote --refs origin "refs/tags/$RELEASE_TAG" | cut -f1)"
+          if [[ -n "$existing_tag" && "$existing_tag" != "$REVIEWED_COMMIT" ]]; then
+            echo 'Existing tag points elsewhere; refusing to move it'
+            exit 1
+          fi
+          if [[ -z "$existing_tag" ]]; then
+            gh api --method POST "repos/$GH_REPO/git/refs" \
+              -f ref="refs/tags/$RELEASE_TAG" -f sha="$REVIEWED_COMMIT" --jq .ref
+          fi
+          actual="$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)"
+          [[ "$actual" == "$REVIEWED_COMMIT" ]]
+          printf '%s points at %s. No release was created.\n' "$RELEASE_TAG" "$actual"
