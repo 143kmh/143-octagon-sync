@@ -432,7 +432,7 @@ impl App {
                 }
             }
             if let Some(folder)=&self.folder{paint::muted(ui,folder.display().to_string());}else{paint::muted(ui,self.t("Подойдёт папка Aimbeast или его библиотека Steam.","Choose your Aimbeast folder or its Steam library."));}
-            let note=self.t("Разрешить отправку истории Normal и Ranked для моих боёв","Allow Normal and Ranked history uploads for my active fights");
+            let note=self.t("Разрешить отправку истории Aimbeast для моих боёв","Allow Aimbeast history uploads for my active fights");
             if ui.add_enabled(self.folder.is_some(),egui::Checkbox::new(&mut self.consent,note)).changed() && !self.consent {
                 self.cancel_resume(false);
             }
@@ -443,7 +443,7 @@ impl App {
                 }
                 paint::muted(ui, self.t("Первый запуск разрешает автосинхронизацию для этой папки, токена и маршрута. «Остановить» ставит её на паузу.", "Your first start authorizes this folder, token and route. Stop sync pauses automatic resume."));
             }
-            if self.folder.is_some(){paint::muted(ui,self.t("Только файлы сценариев активных боёв. Если папки Ranked нет, Normal всё равно работает.","Only files for active scenarios. Normal works without a Ranked folder."));}
+            if self.folder.is_some(){paint::muted(ui,self.t("Sync сам читает обе папки истории, когда они есть, и отправляет только файлы сценариев активных боёв.","Sync automatically reads both history folders when available and uploads only active scenarios."));}
         });
     }
     fn matches(&mut self, ui: &mut egui::Ui) {
@@ -544,10 +544,9 @@ impl App {
             }
             for s in &f.scenarios {
                 ui.label(format!(
-                    "{:02}   {} · {}   /   {} : {}",
+                    "{:02}   {}   /   {} : {}",
                     s.slot,
                     s.name,
-                    s.play_mode,
                     s.score.as_deref().unwrap_or("—"),
                     s.opponent_score.as_deref().unwrap_or("—")
                 ));

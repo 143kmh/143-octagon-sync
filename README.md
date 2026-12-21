@@ -54,8 +54,9 @@ You do not select individual files. The server supplies the expected filename
 and source for your current match; the client sends only changed, validated
 histories for those names. It reads Ranked only from the optional sibling
 `Trainer/Statistics/Ranked` of your selected Normal folder. A missing Ranked
-folder does not interrupt Normal sync. The site decides whether it can verify
-a run; a local log alone does not prove the Ranked board or variant.
+folder does not interrupt Normal sync. No mode selection is needed: the server
+identifies the official scenario and its eligible history source for each fight.
+A local log alone does not prove the leaderboard or variant.
 
 The tray has Open, Stop and Quit on supported Windows/Linux desktops. Closing
 the window exits. Startup is optional on Windows. No background service is installed.

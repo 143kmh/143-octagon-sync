@@ -196,7 +196,7 @@ struct Manifest { profile:Profile, #[serde(rename="match")] fight:Option<Fight>,
 struct DisplayFight { id:String, mode:String, state:String, opponent:String, cutoff:String, finalize_at:String, scenarios:Vec<DisplaySlot> }
 #[derive(Deserialize, Clone)]
 #[serde(rename_all="camelCase")]
-struct DisplaySlot { slot:u32, name:String, play_mode:String, score:Option<String>, opponent_score:Option<String>, cutoff:String }
+struct DisplaySlot { slot:u32, name:String, score:Option<String>, opponent_score:Option<String>, cutoff:String }
 #[derive(Deserialize, Clone)]
 #[serde(rename_all="camelCase")]
 struct V2Target { scenario_id:String, board:String, filename:String, window_key:String }
@@ -446,9 +446,11 @@ fn authorized_targets(m:&Manifest)->Result<Vec<HistoryTarget>>{
     if m.targets.len()>6 || m.v2_targets.len()>40{return Err("Unexpected manifest size".into());}
     let board_ok=|s:&str|matches!(s,"Normal"|"Ranked");
     if m.v2_mod.is_some() || !m.v2_targets.is_empty() {
+        let mut seen=std::collections::HashSet::new();
         return Ok(m.v2_targets.iter().filter(|t|valid_name(&t.filename)&&board_ok(&t.board)
             && !t.scenario_id.is_empty() && t.scenario_id.len()<=20 && t.scenario_id.bytes().all(|b|b.is_ascii_digit())
-            &&t.window_key.len()==64).map(|t|HistoryTarget::V2{scenario:t.scenario_id.clone(),window:t.window_key.clone(),board:t.board.clone(),name:t.filename.clone()}).collect());
+            &&t.window_key.len()==64 && seen.insert((&t.scenario_id,&t.window_key,&t.board,&t.filename)))
+            .map(|t|HistoryTarget::V2{scenario:t.scenario_id.clone(),window:t.window_key.clone(),board:t.board.clone(),name:t.filename.clone()}).collect());
     }
     let Some(f)=&m.fight else{return Ok(Vec::new());};
     if !valid_match(&f.id){return Err("Invalid match from server".into());}

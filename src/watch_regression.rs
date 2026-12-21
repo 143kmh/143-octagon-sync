@@ -185,6 +185,43 @@ fn torn_json_is_not_observed_and_repaired_ranked_file_does_not_contaminate_norma
 }
 
 #[test]
+fn duplicate_v2_manifest_targets_are_deduplicated_without_discarding_other_boards() {
+    let tmp = Sandbox::new();
+    let dirs = tmp.open();
+    let normal = tmp.board("Normal");
+    let ranked = tmp.board("Ranked");
+    let name = "same.json";
+    write_scores(&normal, name, &[101]);
+    write_scores(&ranked, name, &[202]);
+    fs::write(normal.join("unlisted.json"), sample(&[900])).unwrap();
+    let ready = Cell::new(true);
+    let mut m = manifest("m", vec![]);
+    let normal_target = json!({"scenarioId":"1234","board":"Normal","filename":name,"windowKey":"a".repeat(64)});
+    let ranked_target = json!({"scenarioId":"1234","board":"Ranked","filename":name,"windowKey":"a".repeat(64)});
+    m["v2Targets"] = json!([normal_target.clone(), normal_target, ranked_target]);
+    let mut mock = Mock::new(vec![m], &ready);
+    run_mock(&dirs, &mut mock, 8, |n| {
+        if n == 3 {
+            write_scores(&normal, name, &[101, 120]);
+            write_scores(&ranked, name, &[202, 230]);
+        }
+    })
+    .unwrap();
+    for (board, expected) in [("Normal", vec![json!([101]), json!([101, 120])]),
+                              ("Ranked", vec![json!([202]), json!([202, 230])])] {
+        let rows = mock.samples.iter().filter(|b| b["board"] == board).map(|b| {
+            assert_eq!(b["scenarioId"], "1234");
+            assert_eq!(b["filename"], name);
+            assert_eq!(b["action"], "v2Observe");
+            let raw: Value = serde_json::from_str(b["raw"].as_str().unwrap()).unwrap();
+            raw["Score"].clone()
+        }).collect::<Vec<_>>();
+        assert_eq!(rows, expected, "{board}");
+    }
+    assert_eq!(mock.samples.len(), 4);
+}
+
+#[test]
 fn transient_observation_failure_retries_identical_scoped_snapshot_before_dedup() {
     let tmp = Sandbox::new();
     let dirs = tmp.open();
