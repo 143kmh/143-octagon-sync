@@ -75,13 +75,13 @@ folder picking needs a working desktop file-picker portal; the CLI does not.
   watcher or overwrite the stored settings. Disable startup
   before moving or deleting a portable copy. Setup uninstall removes the Sync Run
   value. If migrating from Lite, disable its startup checkbox before deleting it.
-- **Try sync.143aim.club first** is an opt-in route for players who cannot reach
-  the main site. Enable only once the organizer has announced the relay is live.
-  The same token, profile and submission requests can go to either 143 host for
-  this session. After a connection failure, time-out, HTTP 403, 408, 5xx or
-  malformed success response, the client tries the other address and prefers
-  the working one. A 401 or 429 stops that request without switching. Use
-  **Retry saved token** after changing the route. A token is still required.
+- **Use protected RU fallback if the main server fails** is a GUI opt-in.
+  The first connection is to `143aim.club`; on network failure it may use
+  an encrypted message via `ru.143aim.club`. The mirror cannot read the token
+  or the scores. It periodically retries the primary, and never changes route
+  on 401, 429 or a valid application refusal. Old alternate-host grants require
+  approving the folder again; CLI still uses the primary. Keep the PC clock
+  synchronized. [Operator and release guide](ops/ohttp-relay/README.md).
 - **UE4SS · Play Offline** (experimental, Windows only) replaces history watching
   for this session. Use a separate Play Offline copy outside steamapps with
   UE4SS 4.0 already installed. Close the game, choose the ue4ss folder containing

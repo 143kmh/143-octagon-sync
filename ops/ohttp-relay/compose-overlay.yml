@@ -1,0 +1,29 @@
+# Merge into the existing 143-owned gateway compose; do not attach its gateway to egress.
+services:
+  gateway:
+    networks:
+      octagon_ohttp_private: {}
+  octagon-ohttp-gateway:
+    build:
+      context: /PATH/TO/REVIEWED/OCTAGON-CLIENT-CHECKOUT
+      dockerfile: ops/ohttp-relay/Dockerfile
+    environment:
+      OCTAGON_RELAY_BIND: octagon-ohttp-gateway:8080
+      OCTAGON_RELAY_KEY_FILE: /run/octagon/current.key
+    volumes:
+      - /OWNER-ONLY/KEY-DIRECTORY:/run/octagon:ro
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    restart: unless-stopped
+    networks:
+      octagon_ohttp_private:
+        aliases: ["octagon-ohttp-gateway"]
+      octagon_ohttp_egress: {}
+networks:
+  octagon_ohttp_private:
+    internal: true
+  octagon_ohttp_egress:
+    external: true
+    name: ru143mirror_connector_egress

@@ -34,6 +34,7 @@ jobs:
           name: octagon-sync-${{ matrix.os }}-cli-preview
           path: dist/cli/
           if-no-files-found: error
+      - run: cargo +1.100.1 test --locked --features relay-server --bin octagon-sync-relay-gateway
       - run: cargo +1.100.1 test --locked --features gui
       - run: cargo +1.100.1 build --locked --release --features gui
       - name: Stage GUI with SHA-256

@@ -278,7 +278,7 @@ impl App {
     }
     fn set_relay(&mut self, relay: bool) {
         self.relay = relay;
-        super::PRIMARY_FIRST.store(false, Ordering::Relaxed);
+        super::reset_route();
         super::USE_RELAY.store(relay, Ordering::Relaxed);
     }
     fn change_relay(&mut self, relay: bool) {
@@ -354,14 +354,14 @@ impl App {
                 } else {
                     None
                 };
-                // The alternate host only receives the credential when this
-                // exact credential was approved for it (or a manual opt-in).
+                // Only resume the route approved for this exact credential.
+                // The mirror never receives the bare token.
                 let relay = if boot {
                     grant.as_ref().is_some_and(|g| g.relay)
                 } else {
                     selected_relay
                 };
-                super::PRIMARY_FIRST.store(false, Ordering::Relaxed);
+                super::reset_route();
                 super::USE_RELAY.store(relay, Ordering::Relaxed);
                 let client = Client::builder()
                     .https_only(true)
