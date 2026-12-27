@@ -432,6 +432,7 @@ impl App {
                 }
             }
             if let Some(folder)=&self.folder{paint::muted(ui,folder.display().to_string());}else{paint::muted(ui,self.t("Подойдёт папка Aimbeast или его библиотека Steam.","Choose your Aimbeast folder or its Steam library."));}
+            paint::muted(ui,self.t("Общий ПК? Останови Sync перед сменой Steam-аккаунта: файл истории не указывает игрока.","Shared PC? Stop Sync before switching Steam accounts: history files do not identify the player."));
             let note=self.t("Разрешить отправку истории Normal и Ranked для моих боёв","Allow Normal and Ranked history uploads for my active fights");
             if ui.add_enabled(self.folder.is_some(),egui::Checkbox::new(&mut self.consent,note)).changed() && !self.consent {
                 self.cancel_resume(false);

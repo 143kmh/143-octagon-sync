@@ -189,7 +189,7 @@ constitute a code signature or an independent security audit.
 - Uploads use the consented Normal and optional Ranked subdirectories, direct manifest names,
   bounded JSON, automatic history field validation, no redirects or proxy
   discovery, and fixed HTTPS endpoint `https://143aim.club/api/octagon/desktop`
-  with optional GUI relay `https://sync.143aim.club/api/octagon/desktop`.
+  with optional protected GUI relay `https://ru.143aim.club/api/octagon/desktop-relay`.
   Game file metadata are editable, not proof of identity. Do not use a folder
   under concurrent hostile control. A platform-specific race audit is pending.
 - Automatic history snapshots contain only the allowed score/date/stat fields
@@ -208,8 +208,25 @@ constitute a code signature or an independent security audit.
   `%LOCALAPPDATA%\143-octagon-sync\history-queue` on Windows or
   `$XDG_STATE_HOME/143-octagon-sync/history-queue` (default
   `~/.local/state/143-octagon-sync/history-queue`) on Linux. This discards
-  only pending retries, not Steam/Aimbeast game files. A missing server
+  pending retries and local review copies, not Steam/Aimbeast game files. A missing server
   receipt does not establish when a run was eligible.
+- If a match disappears before its receipt, its normalized pending snapshot is
+  moved into a local `review/` subfolder, not silently deleted or sent to a new
+  match. Ambiguous timing and HTTP 409/422 refusals also preserve a review
+  copy. The diagnostics log distinguishes these copies from scored attempts.
+  Review files are deduplicated per target/reason/content, capped at 128
+  (at most 16 MiB of validated histories per scope), and expire after 7 days
+  when this same scope is next opened or adds review copies. There is **no**
+  automatic upload or automatic credit from review files. A malformed live
+  checkpoint stays untouched and pauses only its target; restore from a
+  known-good backup and restart. Do not delete a queue to fix another target.
+- Shared PC: stop Sync **before** changing the Steam account used to play.
+  History JSON does not identify the player. The saved Sync grant binds the
+  upload credential and chosen game folder, not the Steam session.
+- A newly installed or offline client cannot prove when an existing date-only
+  first snapshot was played. No live manifest means no new history reads.
+  An unobserved file that the game overwrites or deletes is not recoverable
+  from Sync; preserve game histories and consult league review when needed.
 - Server-side authentication, match eligibility, deadlines, scoring, review
   and deduplication remain authoritative.
 

@@ -16,6 +16,20 @@ fn digest(parts:&[&[u8]])->String {
 fn key(t:&HistoryTarget)->Result<String>{
     Ok(format!("{}.pending",digest(&[&serde_json::to_vec(t)?])))
 }
+const REVIEW_MAX:usize=128;
+const REVIEW_AGE:std::time::Duration=std::time::Duration::from_secs(7*86400);
+fn is_hash(s:&str)->bool{s.len()==64&&s.bytes().all(|c|c.is_ascii_hexdigit())}
+fn is_review_name(s:&str)->bool{
+    let Some(stem)=s.strip_suffix(".json") else{return false};
+    let mut parts=stem.split('-');
+    parts.next().is_some_and(is_hash)&&parts.next().is_some_and(is_hash)
+        &&parts.next().is_some_and(|r|matches!(r,"retired"|"ambiguous"|"refused"))&&parts.next().is_none()
+}
+fn sync_dir(path:&Path)->Result<()>{
+    #[cfg(unix)] {fs::File::open(path)?.sync_all()?;}
+    #[cfg(not(unix))] let _=path;
+    Ok(())
+}
 impl Store {
     pub(super) fn open(token:&str, source:&Path, match_id:Option<&str>)->Result<Self>{
         #[cfg(windows)] let base=env::var_os("LOCALAPPDATA").map(PathBuf::from);
@@ -43,10 +57,13 @@ impl Store {
         file.write_all(raw.as_bytes())?;
         file.as_file().sync_all()?;
         file.persist(self.0.join(key(t)?))?;
-        Ok(())
+        sync_dir(&self.0)
     }
     pub(super) fn load(&self,t:&HistoryTarget)->Result<Option<String>>{
-        let path=self.0.join(key(t)?);
+        self.load_name(&key(t)?)
+    }
+    fn load_name(&self, name:&str)->Result<Option<String>> {
+        let path=self.0.join(name);
         let m=match fs::symlink_metadata(&path){
             Ok(v)=>v,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into())
         };
@@ -59,19 +76,79 @@ impl Store {
     }
     pub(super) fn ack(&self,t:&HistoryTarget)->Result<()> {
         match fs::remove_file(self.0.join(key(t)?)){
-            Ok(())=>Ok(()),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e.into())
+            Ok(())=>sync_dir(&self.0),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),Err(e)=>Err(e.into())
         }
     }
-    pub(super) fn retain(&self,targets:&[HistoryTarget])->Result<()> {
-        let names=targets.iter().map(key).collect::<Result<HashSet<_>>>()?;
-        for e in fs::read_dir(&self.0)? {
-            let e=e?;let n=e.file_name();let Some(n)=n.to_str()else{continue};
-            if n.strip_suffix(".pending").is_some_and(|s|s.len()==64&&s.bytes().all(|c|c.is_ascii_hexdigit()))&&!names.contains(n) {
-                fs::remove_file(e.path())?;
+    // Local-only review, never enumerated as a replay source. Existing consent scope (account,
+    // install and selected match) still partitions everything. Keep bounded, normalized data only.
+    fn review_dir(&self) -> Result<PathBuf> {
+        let p=self.0.join("review");
+        match fs::create_dir(&p) {
+            Ok(())=>sync_dir(&self.0)?,
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
+            Err(e)=>return Err(e.into()),
+        }
+        if !fs::symlink_metadata(&p)?.is_dir(){return Err("Invalid recovery review directory".into());}
+        Ok(p)
+    }
+    pub(super) fn sweep(&self)->Result<usize> {
+        let p=self.review_dir()?;
+        let mut files=Vec::new();
+        for e in fs::read_dir(&p)? {
+            let e=e?;
+            let n=e.file_name();
+            if !n.to_str().is_some_and(is_review_name)||!e.file_type()?.is_file(){continue;}
+            files.push((e.metadata()?.modified()?,e.path()));
+        }
+        files.sort_unstable();
+        let extra=files.len().saturating_sub(REVIEW_MAX);
+        let now=std::time::SystemTime::now();
+        let mut removed=0;
+        for (i,(time,path)) in files.into_iter().enumerate(){
+            if i<extra||now.duration_since(time).is_ok_and(|age|age>REVIEW_AGE){
+                fs::remove_file(path)?;removed+=1;
             }
         }
-        Ok(())
+        if removed>0 {sync_dir(&p)?;}
+        Ok(removed)
     }
+    fn keep_for_review(&self, filename:&str, raw:&str, reason:&str)->Result<usize> {
+        let base=filename.strip_suffix(".pending").filter(|s|is_hash(s)).ok_or("Invalid recovery scope")?;
+        if !matches!(reason,"retired"|"ambiguous"|"refused"){return Err("Invalid review reason".into());}
+        let p=self.review_dir()?;
+        let dst=p.join(format!("{base}-{}-{reason}.json",digest(&[raw.as_bytes()])));
+        // Idempotent if killed after preserving the snapshot but before removing the live record.
+        if !dst.try_exists()? {
+            let mut tmp=tempfile::NamedTempFile::new_in(&p)?;
+            tmp.write_all(raw.as_bytes())?;tmp.as_file().sync_all()?;tmp.persist(&dst)?;
+        } else if !fs::symlink_metadata(&dst)?.is_file()||fs::metadata(&dst)?.len()!=raw.len() as u64
+            ||fs::read(&dst)?!=raw.as_bytes(){return Err("Conflicting recovery review copy".into());}
+        sync_dir(&p)?;
+        Ok(self.sweep()?)
+    }
+    pub(super) fn copy_for_review(&self,t:&HistoryTarget,raw:&str,reason:&str)->Result<usize>{
+        self.keep_for_review(&key(t)?,raw,reason)
+    }
+    pub(super) fn review(&self,t:&HistoryTarget,raw:&str,reason:&str)->Result<usize>{
+        let removed=self.keep_for_review(&key(t)?,raw,reason)?;
+        self.ack(t)?;Ok(removed)
+    }
+    pub(super) fn retain(&self,targets:&[HistoryTarget])->Result<(usize,usize,usize)> {
+        let names=targets.iter().map(key).collect::<Result<HashSet<_>>>()?;
+        let(mut saved,mut held,mut expired)=(0,0,0);
+        for e in fs::read_dir(&self.0)? {
+            let e=e?;let n=e.file_name();let Some(n)=n.to_str()else{continue};
+            if n.strip_suffix(".pending").is_some_and(is_hash)&&!names.contains(n) {
+                // Leave corrupt / unexpected input alone; never copy arbitrary unvalidated data.
+                let raw=match self.load_name(n){Ok(Some(raw))=>raw,Ok(None)=>continue,Err(_)=>{held+=1;continue}};
+                expired+=self.keep_for_review(n,&raw,"retired")?;
+                fs::remove_file(e.path())?;saved+=1;
+            }
+        }
+        if saved>0 {sync_dir(&self.0)?;}
+        Ok((saved,held,expired))
+    }
+
 }
 
 #[cfg(test)]
@@ -116,7 +193,7 @@ mod tests {
         fn observe(&mut self,r:&Value)->Result<Observation>{
             self.sent.push(serde_json::from_str(r["raw"].as_str().unwrap())?);
             if self.fail{return Err("Connection failed".into());}
-            Ok(Observation{state:"UNCHANGED".into(),new_runs:0,score:None})
+            Ok(Observation{state:"UNCHANGED".into(),new_runs:0,score:None,review:Default::default()})
         }
     }
     #[test]
@@ -142,3 +219,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path="recovery_audit_tests.rs"] mod recovery_audit_tests;

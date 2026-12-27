@@ -106,6 +106,7 @@ impl WatchTransport for Mock<'_> {
         }
         Ok(Observation {
             state: self.receipt.0.into(),
+            review: Default::default(),
             new_runs: self.receipt.1,
             score: None,
         })
