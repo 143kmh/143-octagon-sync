@@ -542,6 +542,8 @@ fn watch_with_outbox(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::syn
     let mut old_targets=None;
     let mut last=HashMap::<HistoryTarget,Arc<str>>::new();
     let mut rejected=HashMap::<HistoryTarget,(Arc<str>,Instant)>::new();
+    let mut review_seen=HashMap::<HistoryTarget,Arc<str>>::new();
+    let mut review_error=HashSet::<HistoryTarget>::new();
     let mut cache=HistoryCache::default();
     let mut waiting=HashSet::new();
     let mut manifest_error=None;
@@ -586,6 +588,8 @@ fn watch_with_outbox(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::syn
         last.retain(|t,_|targets.contains(t));
         waiting.retain(|t|targets.contains(t));
         rejected.retain(|t,_|targets.contains(t));
+        review_seen.retain(|t,_|first.contains_key(t));
+        review_error.retain(|t|first.contains_key(t));
         cache.0.retain(|(b,n),_|targets.iter().any(|t|t.path()==(b.as_str(),n.as_str())));
         let ranked=targets.iter().any(|t|t.path().0=="Ranked").then(||dirs.ranked()).flatten();
         let mut queue=Vec::new();
@@ -595,8 +599,28 @@ fn watch_with_outbox(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::syn
             // Always finish the oldest unacknowledged observation before
             // sampling its cumulative successor. A lost baseline receipt
             // must never silently turn a later scored run into a baseline.
-            if let Some(raw)=first.get(target){queue.push((target.clone(),raw.clone()));continue;}
             let dir=if board=="Normal"{Some(&dirs.normal)}else{ranked.as_ref()};
+            if let Some(raw)=first.get(target){
+                // The first snapshot remains the ONLY automatic request. During
+                // a current manifest-authorized poll the source can advance and then
+                // be truncated by the game. Preserve validated intermediate bytes
+                // locally; do not infer a play time or submit them under a new window.
+                if let (Some(store),Some(d))=(&store,dir){
+                    if let Ok(candidate)=cache.read(d,board,name){
+                        if &candidate!=raw && review_seen.get(target)!=Some(&candidate){
+                            match store.copy_for_review(target,&candidate,"intermediate"){
+                                Ok(expired)=>{
+                                    review_seen.insert(target.clone(),candidate);review_error.remove(target);
+                                    log(format!("{board}/{name}: changed history saved for local review while an earlier snapshot awaits its receipt; not counted by this copy."));
+                                    if expired>0{log(format!("{expired} local review file(s) exceeded retention."));}
+                                },
+                                Err(_)=>{if review_error.insert(target.clone()){log(format!("{board}/{name}: could not save intermediate history for local review; preserve the game file."));}}
+                            }
+                        }
+                    }
+                }
+                queue.push((target.clone(),raw.clone()));continue;
+            }
             let raw=dir.ok_or_else(||->Box<dyn Error>{"Ranked history folder not present".into()}).and_then(|d|cache.read(d,board,name));
             let raw=match raw {Ok(v)=>v,Err(_)=>{
                 if waiting.insert(target.clone()){log(format!("Waiting for readable Aimbeast history: {board}/{name}"));}

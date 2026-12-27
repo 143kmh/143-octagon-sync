@@ -213,7 +213,11 @@ constitute a code signature or an independent security audit.
 - If a match disappears before its receipt, its normalized pending snapshot is
   moved into a local `review/` subfolder, not silently deleted or sent to a new
   match. Ambiguous timing and HTTP 409/422 refusals also preserve a review
-  copy. The diagnostics log distinguishes these copies from scored attempts.
+  copy. If the previously queued snapshot still lacks a receipt while the
+  authenticated manifest authorizes another poll, Sync may store a changed,
+  validated intermediate snapshot for local review only. It never replaces the
+  first automatic request or queues a later copy as a new scored run. When the
+  manifest is unavailable, it does not read this source. The diagnostics log distinguishes these copies from scored attempts.
   Review files are deduplicated per target/reason/content, capped at 128
   (at most 16 MiB of validated histories per scope), and expire after 7 days
   on the next sweep when this exact scope is used. Inactive scopes (including after token rotation) are not swept in the background; remove those manually if no longer needed. There is **no**

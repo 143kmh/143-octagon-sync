@@ -131,3 +131,49 @@ fn redirected_windows_profile_over_max_path_can_persist_and_retire(){
     let t=target(1);let raw=history(1);s.save(&t,&raw).unwrap();
     s.review(&t,&raw,"retired").unwrap();assert!(review_has(&s.0,&raw));
 }
+
+#[cfg(unix)]
+#[test]
+fn former_writer_releases_lease_even_if_descriptor_was_duplicated(){
+    let (tmp,dirs,s)=setup();
+    // A duplicate refers to the same kernel open file description, like an fd
+    // inherited during fork-before-exec. It must not hold a finished writer's lease.
+    let inherited=s.1.try_clone().unwrap();
+    assert!(Store::at(&tmp.path().join("state"),"fixture",&dirs.statistics_path,None).is_err());
+    drop(s);
+    let new=Store::at(&tmp.path().join("state"),"fixture",&dirs.statistics_path,None).unwrap();
+    drop(inherited);
+    assert!(Store::at(&tmp.path().join("state"),"fixture",&dirs.statistics_path,None).is_err());
+    drop(new);
+}
+#[test]
+fn changed_source_while_pending_is_review_only_and_requires_current_manifest(){
+    use std::cell::Cell;
+    for manifest_down in [false,true]{
+        let (tmp,dirs,s)=setup();let root=s.0.clone();let path=tmp.path().join("Trainer/Statistics/Normal/1.json");
+        let should_send=Cell::new(true);
+        struct Delayed<'a>{api:Api,calls:usize,manifest_down:bool,ready:&'a Cell<bool>,raw:Vec<String>}
+        impl WatchTransport for Delayed<'_>{
+            fn manifest(&mut self,b:&Value)->Result<Manifest>{
+                self.calls+=1;if self.manifest_down&&self.calls==2{return Err("Connection failed".into());}self.api.manifest(b)
+            }
+            fn ready_to_observe(&self)->bool{self.ready.get()}
+            fn observe(&mut self,b:&Value)->Result<Observation>{
+                self.raw.push(b["raw"].as_str().unwrap().to_owned());
+                if self.raw.len()==1{return Err("Connection failed".into())}self.api.observe(b)
+            }
+        }
+        let mut api=Delayed{api:Api{slots:vec![1],receipt:"UNCHANGED",seen:vec![]},calls:0,manifest_down,ready:&should_send,raw:vec![]};
+        let old=history(1);let mut row:Value=serde_json::from_str(&old).unwrap();
+        for(v,a) in row.as_object_mut().unwrap(){let a=a.as_array_mut().unwrap();a.push(if v=="Score"{json!(2)}else{a[0].clone()});}
+        let next=row.to_string();
+        let stop=AtomicBool::new(false);let mut n=0;
+        watch_with_outbox(&dirs,None,&stop,&mut api,|_|{},|_|{},|_|{},|flag,_|{
+            n+=1;match n {1=>{fs::write(&path,&next).unwrap();should_send.set(false);},
+                2=>{fs::write(&path,&old).unwrap();should_send.set(true);},5=>flag.store(true,Ordering::Relaxed),_=>{}}
+        },Some(s)).unwrap();
+        assert_eq!(api.raw,vec![old.clone(),old.clone()]);
+        assert_eq!(review_has(&root,&next),!manifest_down,
+            "keep a locally observed successor, never collect one without current authorization");
+    }
+}

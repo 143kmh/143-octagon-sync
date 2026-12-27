@@ -8,6 +8,16 @@ use std::{
 };
 pub(super) struct Store(PathBuf, #[allow(dead_code)] fs::File);
 
+#[cfg(unix)]
+impl Drop for Store {
+    fn drop(&mut self){
+        // flock is associated with the open file description. An unrelated worker
+        // spawning a child may briefly duplicate its fd before exec/close-on-exec.
+        // End *our own* lease when this writer is done, not when its last clone closes.
+        let _=self.1.unlock();
+    }
+}
+
 fn digest(parts:&[&[u8]])->String {
     let mut h=Sha256::new();
     for part in parts { h.update((part.len() as u64).to_le_bytes()); h.update(part); }
@@ -27,7 +37,7 @@ fn is_review_name(s:&str)->bool{
     // Intermediate prerelease archives used separate scope and body hashes.
     // Never replay them; keep managing their documented retention.
     let reason=if next.is_some_and(is_hash){parts.next()}else{next};
-    reason.is_some_and(|r|matches!(r,"retired"|"ambiguous"|"refused"))&&parts.next().is_none()
+    reason.is_some_and(|r|matches!(r,"retired"|"ambiguous"|"refused"|"intermediate"))&&parts.next().is_none()
 }
 fn sync_dir(path:&Path)->Result<()>{
     #[cfg(unix)] {fs::File::open(path)?.sync_all()?;}
@@ -121,7 +131,7 @@ impl Store {
     }
     fn keep_for_review(&self, filename:&str, raw:&str, reason:&str)->Result<usize> {
         let base=filename.strip_suffix(".pending").filter(|s|is_hash(s)).ok_or("Invalid recovery scope")?;
-        if !matches!(reason,"retired"|"ambiguous"|"refused"){return Err("Invalid review reason".into());}
+        if !matches!(reason,"retired"|"ambiguous"|"refused"|"intermediate"){return Err("Invalid review reason".into());}
         let p=self.review_dir()?;
         let dst=p.join(format!("{}-{reason}.json",digest(&[base.as_bytes(),raw.as_bytes()])));
         // Idempotent if killed after preserving the snapshot but before removing the live record.
