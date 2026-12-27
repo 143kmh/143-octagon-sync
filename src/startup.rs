@@ -1,7 +1,8 @@
 //! Opt-in per-user Windows startup. The Run entry contains only our executable
 //! path and an argument, never an account token or game folder.
 use std::{env, ffi::{c_void, OsStr, OsString}, os::windows::{ffi::{OsStrExt, OsStringExt}, process::CommandExt}, path::Path, process::Command};
-const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+fn command_key(subkey:&str)->String {format!(r"HKCU\{subkey}")}
 const NAME: &str = "143 Octagon Sync";
 const BACKGROUND: &str = " --background";
 
@@ -17,9 +18,9 @@ unsafe extern "system" {
     fn RegGetValueW(key: *mut c_void, subkey: *const u16, name: *const u16,
         flags: u32, value_type: *mut u32, data: *mut c_void, bytes: *mut u32) -> i32;
 }
-fn query() -> Option<OsString> {
-    let key: Vec<_> = KEY.encode_utf16().chain(Some(0)).collect();
-    let name: Vec<_> = NAME.encode_utf16().chain(Some(0)).collect();
+fn query_value(subkey:&str,name:&str) -> Option<OsString> {
+    let key: Vec<_> = subkey.encode_utf16().chain(Some(0)).collect();
+    let name: Vec<_> = name.encode_utf16().chain(Some(0)).collect();
     let mut data = [0u16; 261];
     let mut bytes = std::mem::size_of_val(&data) as u32;
     // SAFETY: both input strings are NUL terminated and valid for the call;
@@ -31,6 +32,7 @@ fn query() -> Option<OsString> {
     let wide = &data[..bytes as usize / 2];
     Some(OsString::from_wide(&wide[..wide.iter().position(|x| *x == 0)?]))
 }
+fn query()->Option<OsString>{query_value(SUBKEY,NAME)}
 pub fn enabled() -> bool { query().is_some() }
 
 fn quoted_exe(exe: &Path) -> OsString {
@@ -60,11 +62,12 @@ pub fn migrate_legacy() {
 }
 pub fn set(enable: bool) -> bool {
     let Some(mut cmd) = reg() else { return false };
+    let key=command_key(SUBKEY);
     if enable {
         let Some(value) = env::current_exe().ok().and_then(|p| startup_value(&p)) else { return false };
-        cmd.args(["add", KEY, "/v", NAME, "/t", "REG_SZ", "/d"]).arg(value).arg("/f");
+        cmd.args(["add", key.as_str(), "/v", NAME, "/t", "REG_SZ", "/d"]).arg(value).arg("/f");
     } else {
-        cmd.args(["delete", KEY, "/v", NAME, "/f"]);
+        cmd.args(["delete", key.as_str(), "/v", NAME, "/f"]);
     }
     cmd.output().is_ok_and(|r| r.status.success()) && enabled() == enable
 }
@@ -72,6 +75,21 @@ pub fn set(enable: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cli_writes_and_win32_reads_the_same_disposable_hkcu_key() {
+        // Never touch the real Run value or an existing user setting.
+        let unique=tempfile::tempdir().unwrap();
+        let suffix=unique.path().file_name().unwrap().to_string_lossy();
+        let sub=format!(r"Software\143OctagonSyncTest-{suffix}");
+        let full=command_key(&sub);
+        struct Cleanup(String);
+        impl Drop for Cleanup {fn drop(&mut self){let _=reg().unwrap().args(["delete",&self.0,"/f"]).output();}}
+        let _cleanup=Cleanup(full.clone());
+        assert_ne!(sub,SUBKEY);
+        assert!(reg().unwrap().args(["add",&full,"/v","Probe","/t","REG_SZ","/d","fixture value","/f"]).status().unwrap().success());
+        assert_eq!(query_value(&sub,"Probe"),Some(OsString::from("fixture value")));
+        assert!(query_value(&full,"Probe").is_none());
+    }
     #[test]
     fn command_line_quotes_the_exe_and_contains_only_background_argument() {
         let exe = Path::new(r"C:\Users\Test\143 Octagon Sync\octagon-sync.exe");

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.2.5
+
+- Retain the first unacknowledged history after inconclusive replies. Keep
+  normalized local evidence for manual review after a window changes or the
+  server reports ambiguity. Keep a bounded review copy of intermediate changes
+  observed while another snapshot is pending and the manifest remains
+  authorized. Review snapshots **are not automatically uploaded or scored**.
+- A damaged checkpoint no longer blocks healthy match targets. Keep 409
+  retryable and preserve ambiguous or mixed receipts.
+- Bind V2 history evidence to the authorized server window without inferring
+  an identity or an exact run timestamp from local history.
+- Detect a replaced optional offline journal at its consumed boundary. Retain
+  the original journal, numeric cursor and anchor together; do not remove the
+  anchor to force a replay. A downgrade followed by re-upgrade can require
+  local review.
+- Fix Windows autostart readback and persistence under long redirected
+  application-data paths. Release an ended Unix writer's lock correctly.
+- No game file is changed by the normal watcher. After the update, review any
+  reported recovery state rather than assuming an upload awarded Elo.
+
+Both Normal and Ranked remain supported. Lost file revisions between polls,
+missing authorized manifests and unproven account identity remain limits.
+Windows and Linux x64 builds use the existing installer/update paths; the
+Windows installer is unsigned. See the release checklist and the local
+recovery audit for exact scope, tests, retention and rollback precautions.
+
 ## 0.2.4
 
 - Added an opt-in encrypted RU fallback without changing the primary route.

@@ -204,7 +204,25 @@ struct V2Target { scenario_id:String, board:String, filename:String, window_key:
 struct Target { slot: u8, revision: u32, filename: String, board: String }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Observation { state: String, new_runs: u32, score: Option<String> }
+struct Observation {
+    state:String, new_runs:u32, score:Option<String>,
+    #[serde(default,flatten)] review:ReviewFlags,
+}
+#[derive(Default,Deserialize)]
+#[serde(rename_all="camelCase")]
+struct ReviewFlags{
+    #[serde(default)] review_rows:u32, reason:Option<String>, #[serde(default)] weekly:Vec<WeeklyReceipt>
+}
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase")]
+struct WeeklyReceipt {state:String, #[serde(default)] review_rows:u32}
+impl Observation {
+    fn needs_review(&self)->bool{
+        self.state=="AMBIGUOUS"||self.review.review_rows>0
+            ||self.review.reason.as_deref().is_some_and(|r|r.starts_with("HISTORY_"))
+            ||self.review.weekly.iter().any(|w|!matches!(w.state.as_str(),"BASELINE"|"UNCHANGED"|"COUNTED"|"OBSERVED")||w.review_rows>0)
+    }
+}
 
 #[derive(Debug)]
 enum PrimaryError {
@@ -438,7 +456,7 @@ impl HistoryTarget {
         use serde_json::json;
         match self {
             Self::Legacy{fight,slot,revision,board,name}=>json!({"action":"observe","matchId":fight,"slot":slot,"revision":revision,"filename":name,"board":board,"raw":raw}),
-            Self::V2{scenario,board,name,..}=>json!({"action":"v2Observe","scenarioId":scenario,"filename":name,"board":board,"raw":raw})
+            Self::V2{scenario,window,board,name}=>json!({"action":"v2Observe","windowKey":window,"scenarioId":scenario,"filename":name,"board":board,"raw":raw})
         }
     }
 }
@@ -448,7 +466,7 @@ fn authorized_targets(m:&Manifest)->Result<Vec<HistoryTarget>>{
     if m.v2_mod.is_some() || !m.v2_targets.is_empty() {
         return Ok(m.v2_targets.iter().filter(|t|valid_name(&t.filename)&&board_ok(&t.board)
             && !t.scenario_id.is_empty() && t.scenario_id.len()<=20 && t.scenario_id.bytes().all(|b|b.is_ascii_digit())
-            &&t.window_key.len()==64).map(|t|HistoryTarget::V2{scenario:t.scenario_id.clone(),window:t.window_key.clone(),board:t.board.clone(),name:t.filename.clone()}).collect());
+            &&t.window_key.len()==64&&t.window_key.bytes().all(|c|c.is_ascii_hexdigit())).map(|t|HistoryTarget::V2{scenario:t.scenario_id.clone(),window:t.window_key.clone(),board:t.board.clone(),name:t.filename.clone()}).collect());
     }
     let Some(f)=&m.fight else{return Ok(Vec::new());};
     if !valid_match(&f.id){return Err("Invalid match from server".into());}
@@ -513,14 +531,23 @@ fn watch_with_outbox(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::syn
                         mut wait: impl FnMut(&std::sync::atomic::AtomicBool, Duration), store:Option<outbox::Store>) -> Result<()> {
     use std::collections::{HashMap,HashSet};
     use std::sync::Arc;
+    if let Some(s)=&store {
+        let n=s.sweep()?;
+        if n>0{log(format!("{n} local review file(s) expired or exceeded retention."));}
+    }
     let mut first=HashMap::<HistoryTarget,Arc<str>>::new();
+    // A damaged snapshot must never be replaced with a new baseline. Pause only its
+    // own target until recovery/restart; healthy boards and other matches can proceed.
+    let mut blocked=HashSet::<HistoryTarget>::new();
     let mut old_targets=None;
     let mut last=HashMap::<HistoryTarget,Arc<str>>::new();
     let mut rejected=HashMap::<HistoryTarget,(Arc<str>,Instant)>::new();
+    let mut review_seen=HashMap::<HistoryTarget,Arc<str>>::new();
+    let mut review_error=HashSet::<HistoryTarget>::new();
     let mut cache=HistoryCache::default();
     let mut waiting=HashSet::new();
     let mut manifest_error=None;
-    let mut prev_pending=None;
+    let mut prev_queue:Option<Option<usize>>=None;
     let mut broken=false;
     let mut cursor=0usize;
     while !stop.load(Ordering::Relaxed) {
@@ -530,7 +557,7 @@ fn watch_with_outbox(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::syn
                 if msg.starts_with("HTTP 401"){return Err("Token expired or revoked".into());}
                 if manifest_error.as_ref()!=Some(&msg){log(format!("Manifest unavailable: {msg}"));manifest_error=Some(msg);}
                 if !broken{signal(SyncSignal::ConnectionLost);broken=true;}
-                if prev_pending.take().is_some(){signal(SyncSignal::Queue{pending:None});}
+                if prev_queue!=Some(None){signal(SyncSignal::Queue{pending:None});prev_queue=Some(None);}
                 wait(stop,history_poll(true));continue;
             }
         };
@@ -541,10 +568,18 @@ fn watch_with_outbox(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::syn
         if old_targets.as_ref()!=Some(&targets) {
             first.retain(|t,_|targets.contains(t));
             if let Some(store)=&store {
-                store.retain(&targets)?;
+                let (saved,held,expired)=store.retain(&targets)?;
+                if saved>0 {log(format!("{saved} unavailable target snapshot(s) saved for local review; not uploaded."));}
+                if held>0 {log(format!("{held} retired recovery file(s) need manual inspection; left untouched."));}
+                if expired>0 {log(format!("{expired} local review file(s) expired or exceeded retention."));}
+                blocked.retain(|t|targets.contains(t));
                 for t in &targets {
                     if !first.contains_key(t) {
-                        if let Some(raw)=store.load(t)? {first.insert(t.clone(),raw.into());}
+                        match store.load(t){
+                            Ok(Some(raw))=>{blocked.remove(t);first.insert(t.clone(),raw.into());},
+                            Ok(None)=>{blocked.remove(t);},
+                            Err(_)=>{if blocked.insert(t.clone()){let(b,n)=t.path();log(format!("{b}/{n}: damaged or unreadable recovery snapshot; this target is paused. Restore the file and restart; other targets continue."));}}
+                        }
                     }
                 }
             }
@@ -553,16 +588,39 @@ fn watch_with_outbox(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::syn
         last.retain(|t,_|targets.contains(t));
         waiting.retain(|t|targets.contains(t));
         rejected.retain(|t,_|targets.contains(t));
+        review_seen.retain(|t,_|first.contains_key(t));
+        review_error.retain(|t|first.contains_key(t));
         cache.0.retain(|(b,n),_|targets.iter().any(|t|t.path()==(b.as_str(),n.as_str())));
         let ranked=targets.iter().any(|t|t.path().0=="Ranked").then(||dirs.ranked()).flatten();
         let mut queue=Vec::new();
         for target in &targets{
+            if blocked.contains(target){continue;}
             let (board,name)=target.path();
             // Always finish the oldest unacknowledged observation before
             // sampling its cumulative successor. A lost baseline receipt
             // must never silently turn a later scored run into a baseline.
-            if let Some(raw)=first.get(target){queue.push((target.clone(),raw.clone()));continue;}
             let dir=if board=="Normal"{Some(&dirs.normal)}else{ranked.as_ref()};
+            if let Some(raw)=first.get(target){
+                // The first snapshot remains the ONLY automatic request. During
+                // a current manifest-authorized poll the source can advance and then
+                // be truncated by the game. Preserve validated intermediate bytes
+                // locally; do not infer a play time or submit them under a new window.
+                if let (Some(store),Some(d))=(&store,dir){
+                    if let Ok(candidate)=cache.read(d,board,name){
+                        if &candidate!=raw && review_seen.get(target)!=Some(&candidate){
+                            match store.copy_for_review(target,&candidate,"intermediate"){
+                                Ok(expired)=>{
+                                    review_seen.insert(target.clone(),candidate);review_error.remove(target);
+                                    log(format!("{board}/{name}: changed history saved for local review while an earlier snapshot awaits its receipt; not counted by this copy."));
+                                    if expired>0{log(format!("{expired} local review file(s) exceeded retention."));}
+                                },
+                                Err(_)=>{if review_error.insert(target.clone()){log(format!("{board}/{name}: could not save intermediate history for local review; preserve the game file."));}}
+                            }
+                        }
+                    }
+                }
+                queue.push((target.clone(),raw.clone()));continue;
+            }
             let raw=dir.ok_or_else(||->Box<dyn Error>{"Ranked history folder not present".into()}).and_then(|d|cache.read(d,board,name));
             let raw=match raw {Ok(v)=>v,Err(_)=>{
                 if waiting.insert(target.clone()){log(format!("Waiting for readable Aimbeast history: {board}/{name}"));}
@@ -577,7 +635,8 @@ fn watch_with_outbox(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::syn
             }
         }
         let mut pending=queue.len();
-        if prev_pending!=Some(pending){signal(SyncSignal::Queue{pending:Some(pending)});prev_pending=Some(pending);}
+        let count_known=blocked.is_empty().then_some(pending);
+        if prev_queue!=Some(count_known){signal(SyncSignal::Queue{pending:count_known});prev_queue=Some(count_known);}
         let mut network_err=false;
         let count=targets.len();
         if count>0&&cursor!=0 {
@@ -589,12 +648,22 @@ fn watch_with_outbox(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::syn
             if stop.load(Ordering::Relaxed)||!transport.ready_to_observe(){break;}
             if rejected.get(&target).is_some_and(|(p,at)|p==&raw&&at.elapsed()<Duration::from_secs(60)){continue;}
             let (board,name)=target.path();
-            match transport.observe(&target.body(&raw)){
+            let response=transport.observe(&target.body(&raw)).and_then(|r|{
+                if matches!(r.state.as_str(),"BASELINE"|"UNCHANGED"|"COUNTED"|"OBSERVED"|"AMBIGUOUS"){Ok(r)}
+                else{Err("Unrecognized history receipt; original snapshot retained".into())}
+            });
+            match response{
                 Ok(o)=>{
                     if broken{signal(SyncSignal::ConnectionRestored);broken=false;}
                     if o.new_runs>0&&matches!(o.state.as_str(),"COUNTED"|"OBSERVED"){signal(SyncSignal::ResultSent);}
                     log(format!("{board}/{name}: {} · {} new runs · score {}",o.state,o.new_runs,o.score.as_deref().unwrap_or("—")));
-                    if let Some(store)=&store{store.ack(&target)?;}
+                    if let Some(store)=&store{
+                        if o.needs_review(){
+                            let expired=store.review(&target,&raw,"ambiguous")?;
+                            log(format!("{board}/{name}: one or more rows or match windows need local review; see the server-confirmed score above."));
+                            if expired>0{log(format!("{expired} local review file(s) exceeded retention."));}
+                        }else{store.ack(&target)?;}
+                    }
                     first.remove(&target);rejected.remove(&target);last.insert(target,raw);pending-=1;
                 }
                 Err(e)=>{
@@ -603,9 +672,17 @@ fn watch_with_outbox(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::syn
                     cursor=(targets.iter().position(|t|t==&target).unwrap()+1)%count;
                     if target_refusal(&msg){
                         log(format!("{board}/{name}: {msg}. Check match eligibility or submit for review."));
-                        if let Some(store)=&store{store.ack(&target)?;}
-                        first.remove(&target);
-                        rejected.insert(target,(raw,Instant::now()));pending-=1;
+                        // 409 may be retryable (including an older server's "Retry snapshot").
+                        // Do not replace the original with a later cumulative unobserved file.
+                        let hold=msg.starts_with("HTTP 409");
+                        if let Some(store)=&store{
+                            let expired=if hold {store.copy_for_review(&target,&raw,"refused")?}
+                                else {store.review(&target,&raw,"refused")?};
+                            log(format!("{board}/{name}: refused snapshot preserved for local review."));
+                            if expired>0{log(format!("{expired} local review file(s) exceeded retention."));}
+                        }
+                        if !hold{first.remove(&target);pending-=1;}
+                        rejected.insert(target,(raw,Instant::now()));
                     }else{
                         if !broken {log(format!("{board}/{name}: {msg}; will retry."));signal(SyncSignal::ConnectionLost);broken=true;}
                         network_err=true;break;
@@ -614,7 +691,8 @@ fn watch_with_outbox(dirs: &HistoryDirs, match_id: Option<&str>, stop: &std::syn
             }
         }
         if broken&&!network_err&&pending==0&&fresh{signal(SyncSignal::ConnectionRestored);broken=false;}
-        if prev_pending!=Some(pending){signal(SyncSignal::Queue{pending:Some(pending)});prev_pending=Some(pending);}
+        let count_known=blocked.is_empty().then_some(pending);
+        if prev_queue!=Some(count_known){signal(SyncSignal::Queue{pending:count_known});prev_queue=Some(count_known);}
         wait(stop,history_poll(count==0||network_err));
     }
     Ok(())
@@ -812,7 +890,7 @@ mod tests {
                 self.snapshots.push((body["board"].as_str().unwrap().to_owned(), scores));
                 let baseline=self.snapshots.len()==1;
                 Ok(Observation{state:(if baseline {"BASELINE"} else {"OBSERVED"}).into(),
-                    new_runs:if baseline {0}else{1},score:(!baseline).then_some("900".into())})
+                    new_runs:if baseline {0}else{1},score:(!baseline).then_some("900".into()),review:Default::default()})
             }
         }
 

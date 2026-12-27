@@ -106,6 +106,7 @@ impl WatchTransport for Mock<'_> {
         }
         Ok(Observation {
             state: self.receipt.0.into(),
+            review: Default::default(),
             new_runs: self.receipt.1,
             score: None,
         })
@@ -254,6 +255,8 @@ fn revision_and_expanded_v2_window_require_fresh_evidence_even_when_file_is_unch
     let mut m = Mock::new(vec![a.clone(), a, b.clone(), b], &ready);
     run_mock(&dirs, &mut m, 5, |_| {}).unwrap();
     assert_eq!(m.samples.len(), 2);
+    assert_eq!(m.samples[0]["windowKey"],json!("a".repeat(64)));
+    assert_eq!(m.samples[1]["windowKey"],json!("b".repeat(64)));
     assert!(m
         .samples
         .iter()
