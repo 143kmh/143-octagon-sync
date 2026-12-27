@@ -220,7 +220,7 @@ impl Observation {
     fn needs_review(&self)->bool{
         self.state=="AMBIGUOUS"||self.review.review_rows>0
             ||self.review.reason.as_deref().is_some_and(|r|r.starts_with("HISTORY_"))
-            ||self.review.weekly.iter().any(|w|w.state=="AMBIGUOUS"||w.review_rows>0)
+            ||self.review.weekly.iter().any(|w|!matches!(w.state.as_str(),"BASELINE"|"UNCHANGED"|"COUNTED"|"OBSERVED")||w.review_rows>0)
     }
 }
 
@@ -456,7 +456,7 @@ impl HistoryTarget {
         use serde_json::json;
         match self {
             Self::Legacy{fight,slot,revision,board,name}=>json!({"action":"observe","matchId":fight,"slot":slot,"revision":revision,"filename":name,"board":board,"raw":raw}),
-            Self::V2{scenario,board,name,..}=>json!({"action":"v2Observe","scenarioId":scenario,"filename":name,"board":board,"raw":raw})
+            Self::V2{scenario,window,board,name}=>json!({"action":"v2Observe","windowKey":window,"scenarioId":scenario,"filename":name,"board":board,"raw":raw})
         }
     }
 }
@@ -466,7 +466,7 @@ fn authorized_targets(m:&Manifest)->Result<Vec<HistoryTarget>>{
     if m.v2_mod.is_some() || !m.v2_targets.is_empty() {
         return Ok(m.v2_targets.iter().filter(|t|valid_name(&t.filename)&&board_ok(&t.board)
             && !t.scenario_id.is_empty() && t.scenario_id.len()<=20 && t.scenario_id.bytes().all(|b|b.is_ascii_digit())
-            &&t.window_key.len()==64).map(|t|HistoryTarget::V2{scenario:t.scenario_id.clone(),window:t.window_key.clone(),board:t.board.clone(),name:t.filename.clone()}).collect());
+            &&t.window_key.len()==64&&t.window_key.bytes().all(|c|c.is_ascii_hexdigit())).map(|t|HistoryTarget::V2{scenario:t.scenario_id.clone(),window:t.window_key.clone(),board:t.board.clone(),name:t.filename.clone()}).collect());
     }
     let Some(f)=&m.fight else{return Ok(Vec::new());};
     if !valid_match(&f.id){return Err("Invalid match from server".into());}

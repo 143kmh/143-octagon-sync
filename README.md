@@ -216,7 +216,7 @@ constitute a code signature or an independent security audit.
   copy. The diagnostics log distinguishes these copies from scored attempts.
   Review files are deduplicated per target/reason/content, capped at 128
   (at most 16 MiB of validated histories per scope), and expire after 7 days
-  when this same scope is next opened or adds review copies. There is **no**
+  on the next sweep when this exact scope is used. Inactive scopes (including after token rotation) are not swept in the background; remove those manually if no longer needed. There is **no**
   automatic upload or automatic credit from review files. A malformed live
   checkpoint stays untouched and pauses only its target; restore from a
   known-good backup and restart. Do not delete a queue to fix another target.

@@ -17,6 +17,7 @@ impl WatchTransport for Api {
     }
     fn observe(&mut self,b:&Value)->Result<Observation>{
         self.seen.push(b["slot"].as_u64().unwrap());
+        if self.receipt=="UNKNOWN_WEEKLY"{return Ok(serde_json::from_value(json!({"state":"COUNTED","newRuns":1,"score":"101","weekly":[{"state":"FUTURE_STATE"}]}))?);}
         if self.receipt=="MIXED"{return Ok(serde_json::from_value(json!({"state":"COUNTED","newRuns":1,"score":"100","weekly":[{"state":"AMBIGUOUS"}]}))?);}
         if self.receipt=="409"{return Err("HTTP 409".into());}
         Ok(Observation{state:self.receipt.into(),new_runs:0,score:None,review:Default::default()})
@@ -62,7 +63,7 @@ fn unrecognized_receipt_does_not_acknowledge_snapshot(){
 }
 #[test]
 fn ambiguous_and_refused_snapshot_retained_for_review(){
-    for state in ["AMBIGUOUS","409","MIXED"] {
+    for state in ["AMBIGUOUS","409","MIXED","UNKNOWN_WEEKLY"] {
         let (_tmp,dirs,s)=setup();let root=s.0.clone();
         let mut a=Api{slots:vec![1],receipt:state,seen:vec![]};
         let log=tick(&dirs,s,&mut a).unwrap();

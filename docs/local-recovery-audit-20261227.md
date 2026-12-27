@@ -27,7 +27,7 @@ test pass is **not** verification of that OS.
 
 * Both direct `Trainer/Statistics/Normal` and its literal `Ranked` sibling
   are supported. Files are chosen strictly from an authorized server manifest;
-  there is no unrestricted library scan. No active manifest, no reads of new
+  there is no unrestricted library scan. V2 observations echo the manifest’s authorized window key; this is a scope constraint, not an identity or time claim. No active manifest, no reads of new
   gameplay. No file watcher is relied on for correctness: periodic polling
   rechecks unchanged size/mtime after 10 s. A file that exists only between
   polls cannot be guaranteed detectable.
@@ -52,7 +52,7 @@ test pass is **not** verification of that OS.
   guess UTC from a date, or credit history from another token.
 * `OBSERVED` means received, not necessarily accepted for competitive score.
   `AMBIGUOUS`, a scoped weekly ambiguity and partial review rows are not
-  equivalent to a failed entire batch. The log distinguishes these cases.
+  equivalent to a failed entire batch. Unknown nested states also preserve a local review copy without inventing additional score. The log distinguishes these cases.
 * Optional offline Lua journals are distinct from Steam histories. A successful
   source-specific terminal receipt advances the byte cursor; a transient
   transport failure leaves it intact. The mod heartbeat expires after 90s
