@@ -223,6 +223,13 @@ constitute a code signature or an independent security audit.
 - Shared PC: stop Sync **before** changing the Steam account used to play.
   History JSON does not identify the player. The saved Sync grant binds the
   upload credential and chosen game folder, not the Steam session.
+- Optional Play Offline journals keep the existing numeric `.pos` cursor plus a
+  small `.anchor` that binds its boundary to the bytes of the last processed
+  row. If that boundary no longer matches, Sync stops this journal for review;
+  it does not submit the replacement or remove it on uninstall. Save the
+  matching `.runs`, `.pos` and `.anchor` together. Old numeric-only cursors
+  remain readable; only subsequent receipts can be bound. Unchanged last
+  rows cannot prove that all earlier bytes are unchanged.
 - A newly installed or offline client cannot prove when an existing date-only
   first snapshot was played. No live manifest means no new history reads.
   An unobserved file that the game overwrites or deletes is not recoverable

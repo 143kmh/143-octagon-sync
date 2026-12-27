@@ -94,6 +94,36 @@ fn offset(dir: &Path, key: &str) -> Result<u64> {
     }
     Ok(fs::read_to_string(p)?.parse()?)
 }
+// Keep the existing decimal .pos for downgrade compatibility. A companion receipt
+// binds that offset to the bytes actually processed, not a later reread of the file.
+// Two generations cover an exit between the two atomic file replacements.
+#[derive(Clone,serde::Serialize,serde::Deserialize)]
+struct RowWitness {start:u64,end:u64,digest:String}
+#[derive(serde::Serialize,serde::Deserialize)]
+struct WitnessPair {latest:RowWitness, prior:Option<RowWitness>, legacy_origin:Option<u64>}
+fn checkpoint_write(dir:&Path,name:&str,value:&str)->Result<()>{
+    let mut tmp=tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(value.as_bytes())?;tmp.as_file().sync_all()?;
+    tmp.persist(dir.join(name))?;
+    #[cfg(unix)] {fs::File::open(dir)?.sync_all()?;}
+    Ok(())
+}
+fn witness_at(dir:&Path,key:&str,pos:u64,file:&mut fs::File)->Result<Option<RowWitness>> {
+    let receipt=dir.join(format!("{key}.anchor"));
+    if pos==0||!receipt.try_exists()? {return Ok(None);} // existing v0.2.4 numeric-only cursor
+    let error="Journal checkpoint does not match the saved runs; stop Sync and keep both files for manual review.";
+    if !regular(&receipt)||receipt.metadata()?.len()>1024{return Err(error.into());}
+    let pair:WitnessPair=serde_json::from_slice(&fs::read(receipt)?).map_err(|_|error)?;
+    if pair.prior.is_none()&&pair.legacy_origin==Some(pos)&&pair.latest.end>pos{return Ok(None);}
+    let Some(mark)=std::iter::once(pair.latest).chain(pair.prior).find(|w|w.end==pos)
+        else{return Err(error.into());};
+    let n=mark.end.checked_sub(mark.start).filter(|&n|n>0&&n<=1024*1024+8192).ok_or(error)?;
+    if file.metadata()?.len()<pos || mark.digest.len()!=64{return Err(error.into());}
+    file.seek(SeekFrom::Start(mark.start))?;
+    let mut hash=Sha256::new();let count=std::io::copy(&mut file.take(n),&mut hash)?;
+    if count!=n||format!("{:x}",hash.finalize())!=mark.digest{return Err(error.into());}
+    Ok(Some(mark))
+}
 pub fn remove(root: &Path) -> Result<()> {
     let dir = installed(root)?;
     let mut files = vec![];
@@ -107,10 +137,12 @@ pub fn remove(root: &Path) -> Result<()> {
         if let Some((key, ext)) = name.split_once('.') {
             if key.len() == 64
                 && key.bytes().all(|v| v.is_ascii_hexdigit())
-                && matches!(ext, "runs" | "pos" | "card")
+                && matches!(ext, "runs" | "pos" | "card" | "anchor")
             {
-                if ext == "runs" && offset(&dir, key)? != entry.metadata()?.len() {
-                    return Err("Unsent runs remain. Mod kept.".into());
+                if ext=="runs" {
+                    let pos=offset(&dir,key)?;
+                    if pos!=entry.metadata()?.len(){return Err("Unsent runs remain. Mod kept.".into());}
+                    witness_at(&dir,key,pos,&mut fs::File::open(entry.path())?)?;
                 }
                 files.push(entry.path());
             }
@@ -197,6 +229,7 @@ fn send_next(
     }
     let mut pos = offset(dir, key)?;
     let mut file = fs::File::open(file)?;
+    let prior=witness_at(dir,key,pos,&mut file)?;
     if file.metadata()?.len()<pos {
         // The journal was truncated (e.g. game restored a backup). Re-read
         // from zero; the idempotency key derives from the original line.
@@ -208,6 +241,7 @@ fn send_next(
     let mut reader=BufReader::new(file);
     (&mut reader).take(2048).read_until(b'\n', &mut line)?;
     let mut consumed=line.len() as u64;
+    let mut witness_hash=Sha256::new();witness_hash.update(&line);
     if !line.ends_with(b"\n") {
         if line.len()<2048{return Ok(None);}
         // The old 2 KiB read retried the same corrupt line forever and
@@ -219,7 +253,7 @@ fn send_next(
             let buf=reader.fill_buf()?;
             if buf.is_empty(){return Ok(None);}
             let take=buf.iter().position(|&b|b==b'\n').map(|n|{found=true;n+1}).unwrap_or(buf.len());
-            reader.consume(take);
+            witness_hash.update(&buf[..take]);reader.consume(take);
             consumed+=take as u64;
             if found{break;}
         }
@@ -249,11 +283,11 @@ fn send_next(
     } else {
         "SKIPPED STALE OR INVALID RUN".into()
     };
-    replace(
-        dir,
-        &format!("{key}.pos"),
-        &(pos + consumed).to_string(),
-    )?;
+    let end=pos.checked_add(consumed).ok_or("Journal cursor overflow")?;
+    let latest=RowWitness{start:pos,end,digest:format!("{:x}",witness_hash.finalize())};
+    let legacy_origin=(prior.is_none()&&pos>0).then_some(pos);
+    checkpoint_write(dir,&format!("{key}.anchor"),&serde_json::to_string(&WitnessPair{latest,prior,legacy_origin})?)?;
+    checkpoint_write(dir,&format!("{key}.pos"),&end.to_string())?;
     Ok(Some(status))
 }
 /// Exact count of complete journal entries still waiting for a receipt. A big
@@ -390,7 +424,9 @@ pub fn watch(
             }
             Err(e) => {
                 log(format!("Offline mode: {e}. Retrying."));
-                status = "RETRY".into();
+                if e.to_string().starts_with("Journal checkpoint"){
+                    status="REVIEW".into();if last_count!=Some(None){signal(SyncSignal::Queue{pending:None});last_count=Some(None);}
+                }else{status = "RETRY".into();}
                 session.status(&status)?;
                 if e.to_string().starts_with("HTTP 429") {
                     65
@@ -524,4 +560,45 @@ mod journal_recovery_tests {
         assert!(send_next(tmp.path(),&f(),key,|_|Ok(json!({"state":"COUNTED"}))).unwrap().is_some());
         assert_eq!(offset(tmp.path(),key).unwrap(),RUN.len() as u64);
     }
+}
+
+#[cfg(test)]
+mod journal_cursor_binding_tests {
+    use super::*;
+    fn fight()->Fight{serde_json::from_value(json!({"id":"m","week":1,"state":"LIVE","cutoff":"2099","opponents":[],"scenarios":[{"scenarioId":"11","revision":1,"slot":1,"name":"test","score":null,"baseline":false}]})).unwrap()}
+    const LINE:&str="1797000000\t1\t11\t1\t1\tranked\t100\t6\tTest\n";
+    #[test]
+    fn equal_length_rewrite_cannot_silently_look_fully_delivered_or_be_uninstalled(){
+        let tmp=tempfile::tempdir().unwrap();let root=tmp.path();fs::create_dir(root.join("Mods")).unwrap();fs::write(root.join("Mods/mods.txt"),"").unwrap();
+        install(root).unwrap();let dir=installed(root).unwrap();let k=hash("fixture");let runs=dir.join(format!("{k}.runs"));
+        fs::write(&runs,LINE).unwrap();send_next(&dir,&fight(),&k,|_|Ok(json!({"state":"COUNTED"}))).unwrap();
+        let changed=LINE.replace("\t100\t","\t999\t");fs::write(&runs,&changed).unwrap();
+        let res=send_next(&dir,&fight(),&k,|_|panic!("never upload replacement automatically"));
+        assert!(res.is_err(),"rewritten unseen row must not appear drained");
+        assert!(remove(root).is_err());assert_eq!(fs::read_to_string(&runs).unwrap(),changed);
+    }
+    #[test]
+    fn interrupted_persistence_retries_from_old_pos_without_skipping_a_record(){
+        let t=tempfile::tempdir().unwrap();let k="fixture";let runs=t.path().join("fixture.runs");
+        let second=LINE.replace("\t100\t","\t222\t");
+        fs::write(&runs,format!("{LINE}{second}")).unwrap();
+        send_next(t.path(),&fight(),k,|_|Ok(json!({"state":"COUNTED"}))).unwrap();
+        let mut id=Value::Null;
+        send_next(t.path(),&fight(),k,|r|{id=r["runId"].clone();Ok(json!({"state":"COUNTED"}))}).unwrap();
+        // The new anchor was committed, but the old decimal offset is still on disk.
+        fs::write(t.path().join("fixture.pos"),LINE.len().to_string()).unwrap();
+        send_next(t.path(),&fight(),k,|r|{assert_eq!(r["runId"],id);Ok(json!({"state":"COUNTED","duplicate":true}))}).unwrap();
+        assert!(send_next(t.path(),&fight(),k,|_|panic!()).unwrap().is_none());
+    }
+    #[test]
+    fn legacy_cursor_is_not_backfilled_or_discarded_during_upgrade(){
+        let t=tempfile::tempdir().unwrap();let k="fixture";let runs=t.path().join("fixture.runs");
+        let second=LINE.replace("\t100\t","\t222\t");fs::write(&runs,format!("{LINE}{second}")).unwrap();
+        fs::write(t.path().join("fixture.pos"),LINE.len().to_string()).unwrap();
+        send_next(t.path(),&fight(),k,|r|{assert_eq!(r["score"],"222");Ok(json!({"state":"COUNTED"}))}).unwrap();
+        // Crash on first upgraded write, before moving the numeric legacy cursor.
+        fs::write(t.path().join("fixture.pos"),LINE.len().to_string()).unwrap();
+        send_next(t.path(),&fight(),k,|r|{assert_eq!(r["score"],"222");Ok(json!({"state":"COUNTED","duplicate":true}))}).unwrap();
+    }
+
 }
