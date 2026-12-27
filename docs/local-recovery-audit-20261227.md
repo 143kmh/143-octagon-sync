@@ -93,3 +93,9 @@ independent sign-off. Existing CI builds artifacts on branch/PR; releases and
 tagging are manual workflows. No release, installer publication or tag is
 necessary to review this patch. A binary rollback does not score review files.
 Keep review contents private; deleting this scope also deletes local recovery.
+
+Windows runner note: an intermediate PR revision reproduced Win32
+ERROR_PATH_NOT_FOUND while archiving long recovery paths (five native failures).
+The candidate uses a single short digest of scope + content and canonical
+verbatim Windows paths for native tempfile persistence. A Windows-only
+redirected-profile fixture exercises a full path longer than 260 characters.

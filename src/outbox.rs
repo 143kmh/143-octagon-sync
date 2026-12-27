@@ -22,8 +22,12 @@ fn is_hash(s:&str)->bool{s.len()==64&&s.bytes().all(|c|c.is_ascii_hexdigit())}
 fn is_review_name(s:&str)->bool{
     let Some(stem)=s.strip_suffix(".json") else{return false};
     let mut parts=stem.split('-');
-    parts.next().is_some_and(is_hash)&&parts.next().is_some_and(is_hash)
-        &&parts.next().is_some_and(|r|matches!(r,"retired"|"ambiguous"|"refused"))&&parts.next().is_none()
+    if !parts.next().is_some_and(is_hash){return false;}
+    let next=parts.next();
+    // Intermediate prerelease archives used separate scope and body hashes.
+    // Never replay them; keep managing their documented retention.
+    let reason=if next.is_some_and(is_hash){parts.next()}else{next};
+    reason.is_some_and(|r|matches!(r,"retired"|"ambiguous"|"refused"))&&parts.next().is_none()
 }
 fn sync_dir(path:&Path)->Result<()>{
     #[cfg(unix)] {fs::File::open(path)?.sync_all()?;}
@@ -46,6 +50,9 @@ impl Store {
         #[cfg(unix)] {use std::os::unix::fs::DirBuilderExt;b.mode(0o700);}
         b.create(&dir)?;
         if !fs::symlink_metadata(&dir)?.is_dir(){return Err("Invalid local queue directory".into());}
+        // tempfile uses native Win32 MoveFileExW for persistence. Canonical Windows
+        // paths include the verbatim prefix, including on long redirected profiles.
+        #[cfg(windows)] let dir=fs::canonicalize(dir)?;
         // A second GUI / CLI process must never race an in-flight checkpoint.
         // File locks are released on drain, cancel and abnormal process exit.
         let lock=fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join(".writer.lock"))?;
@@ -116,7 +123,7 @@ impl Store {
         let base=filename.strip_suffix(".pending").filter(|s|is_hash(s)).ok_or("Invalid recovery scope")?;
         if !matches!(reason,"retired"|"ambiguous"|"refused"){return Err("Invalid review reason".into());}
         let p=self.review_dir()?;
-        let dst=p.join(format!("{base}-{}-{reason}.json",digest(&[raw.as_bytes()])));
+        let dst=p.join(format!("{}-{reason}.json",digest(&[base.as_bytes(),raw.as_bytes()])));
         // Idempotent if killed after preserving the snapshot but before removing the live record.
         if !dst.try_exists()? {
             let mut tmp=tempfile::NamedTempFile::new_in(&p)?;

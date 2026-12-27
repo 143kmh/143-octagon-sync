@@ -229,7 +229,10 @@ constitute a code signature or an independent security audit.
   it does not submit the replacement or remove it on uninstall. Save the
   matching `.runs`, `.pos` and `.anchor` together. Old numeric-only cursors
   remain readable; only subsequent receipts can be bound. Unchanged last
-  rows cannot prove that all earlier bytes are unchanged.
+  rows cannot prove that all earlier bytes are unchanged. A downgraded client
+  may advance the numeric cursor without updating the witness; on re-upgrade
+  that mismatch stops for manual review. Keep the file trio together; do not
+  silently discard the witness to force a replay.
 - A newly installed or offline client cannot prove when an existing date-only
   first snapshot was played. No live manifest means no new history reads.
   An unobserved file that the game overwrites or deletes is not recoverable

@@ -121,3 +121,13 @@ fn recovery_after_real_process_exit_before_receipt() {
     tick(&dirs,s,&mut a).unwrap();
     assert_eq!(a.seen,[1]);assert!(!path.exists());
 }
+
+#[cfg(windows)]
+#[test]
+fn redirected_windows_profile_over_max_path_can_persist_and_retire(){
+    let temp=tempfile::tempdir().unwrap();
+    let mut deep=temp.path().to_owned();for _ in 0..5 {deep.push("fixture-redirected-windows-profile-012345678901234567890123456789");}
+    let s=Store::at(&deep,"fixture",Path::new("game"),None).unwrap();
+    let t=target(1);let raw=history(1);s.save(&t,&raw).unwrap();
+    s.review(&t,&raw,"retired").unwrap();assert!(review_has(&s.0,&raw));
+}
